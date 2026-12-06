@@ -370,7 +370,8 @@ ApplicationWindow {
 
             // ---------------------------------------------------------- sidebar
             Rectangle {
-                Layout.preferredWidth: 204
+                // Narrower in small windows, so the reading pane keeps room.
+                Layout.preferredWidth: win.width < 1000 ? 176 : 204
                 Layout.fillHeight: true
                 color: win.rail
 
@@ -499,7 +500,7 @@ ApplicationWindow {
 
             // ------------------------------------------------------ thread list
             Rectangle {
-                Layout.preferredWidth: 340
+                Layout.preferredWidth: Math.round(Math.max(260, Math.min(360, win.width * 0.27)))
                 Layout.fillHeight: true
                 color: win.rail
 
