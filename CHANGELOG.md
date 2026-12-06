@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Conversations. The message list shows one row per conversation, with how
+  many messages it has, and your replies from Sent are part of it. Earlier
+  and later messages are folded around the one you read; click one, or press
+  N / P, to open it. Archive, delete and mark read act on the conversation's
+  messages in the folder you are in, so your sent copies stay in Sent.
+  Messages are grouped by their reply headers, and replies without them by
+  subject and correspondent. The gist, drafted replies and questions take
+  the earlier messages into account.
+- Gist can be the system mail app: it handles `mailto:` links, and a second
+  launch hands the link to the running Gist instead of starting another one.
+  Make it the default with
+  `xdg-mime default gist-mail.desktop x-scheme-handler/mailto`.
+
+### Changed
+- The sidebar and message list narrow in small windows.
+- The Inbox count is of unread conversations.
+- Database schema upgraded to v5. Existing mail is grouped into
+  conversations on first start (about a second for 20,000 messages).
+
+### Fixed
+- Opening a `mailto:` link from an email threw a script error and left the
+  composer without focus.
+
 ## 0.3.0 — 2026-12-06
 
 ### Fixed

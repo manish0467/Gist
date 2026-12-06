@@ -128,6 +128,20 @@ impl Engine {
                     .map_err(|e| e.to_string())?;
                 Ok(serde_json::to_value(list).unwrap())
             }
+            "list_threads" => {
+                let folder = Some(s(p, "folder")).filter(|f| !f.is_empty()).unwrap_or_else(|| "inbox".into());
+                let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(500) as u32;
+                let rows = self
+                    .storage
+                    .list_threads(&folder, &s(p, "query"), limit)
+                    .map_err(|e| e.to_string())?;
+                Ok(serde_json::to_value(rows).unwrap())
+            }
+            "get_thread" => {
+                let trash = p.get("trash").and_then(Value::as_bool).unwrap_or(false);
+                let list = self.storage.get_thread(&s(p, "thread_id"), trash).map_err(|e| e.to_string())?;
+                Ok(serde_json::to_value(list).unwrap())
+            }
             "get_message" => {
                 let id = s(p, "id");
                 let detail = self.message_detail(&id, p.get("allow_remote").and_then(Value::as_bool).unwrap_or(false))?;
@@ -166,6 +180,22 @@ impl Engine {
             "counts" => {
                 let (unread, starred) = self.storage.counts().map_err(|e| e.to_string())?;
                 Ok(json!({"inbox_unread": unread, "starred": starred}))
+            }
+            // These act on "id", or on every message of "ids" (a conversation).
+            "set_read" | "set_starred" | "move" | "delete" if p.get("ids").is_some() => {
+                let ids: Vec<String> = p["ids"]
+                    .as_array()
+                    .ok_or("ids must be a list")?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                for id in ids {
+                    let mut one = p.clone();
+                    one.as_object_mut().unwrap().remove("ids");
+                    one["id"] = json!(id);
+                    self.call(method, &one)?;
+                }
+                Ok(Value::Null)
             }
             "set_read" => self.set_flag(p, "is_unread", "flag_seen", |b| !b, "read"),
             "set_starred" => self.set_flag(p, "is_starred", "flag_flagged", |b| b, "starred"),
@@ -805,13 +835,33 @@ impl Engine {
 
     // -------------------------------------------------------------------- AI
 
+    /// Up to five messages that came before `msg` in its conversation, newest
+    /// first. Ones that cannot be downloaded in full keep their preview.
+    fn earlier_in_thread(&self, msg: &Message) -> Vec<Message> {
+        let Ok(thread) = self.storage.get_thread(&msg.thread_id, msg.folder == "trash") else {
+            return Vec::new();
+        };
+        thread
+            .into_iter()
+            .filter(|m| m.id != msg.id && m.message_id != msg.message_id && m.date_ts <= msg.date_ts)
+            .rev()
+            .take(5)
+            .map(|m| {
+                let id = m.id.clone();
+                self.message(&id).and_then(|full| self.ensure_full(full)).unwrap_or(m)
+            })
+            .collect()
+    }
+
     fn run_ai(&self, p: &Value) {
         let request_id = s(p, "request_id");
         let task_name = s(p, "task");
         let message_id = s(p, "message_id");
         let result = (|| -> Result<String, String> {
-            // The AI reads the whole email, not the preview kept by sync.
+            // The AI reads the whole email, not the preview kept by sync, and
+            // the earlier messages of its conversation.
             let msg = self.ensure_full(self.message(&message_id)?)?;
+            let earlier = self.earlier_in_thread(&msg);
             let cfg = ai::load_config(&self.storage);
             let signature = Some(self.storage.get_setting("signature.name").ok().flatten().unwrap_or_default())
                 .filter(|n| !n.trim().is_empty())
@@ -825,7 +875,7 @@ impl Engine {
                 "ask" => ai::Task::Ask { question: &question },
                 other => return Err(format!("Unknown AI task {}", other)),
             };
-            let (system, user) = ai::build_prompt(task, &msg);
+            let (system, user) = ai::build_prompt(task, &msg, &earlier);
             let rid = request_id.clone();
             let text = ai::run(&cfg, &system, &user, &mut |delta| {
                 self.emit(json!({"event": "ai_chunk", "request_id": rid, "text": delta}));
@@ -922,6 +972,37 @@ mod tests {
         e.storage.move_local("m1", "trash").unwrap();
         e.call("delete", &json!({"id": "m1"})).unwrap();
         assert!(e.storage.get_message("m1").unwrap().is_none());
+    }
+
+    #[test]
+    fn conversation_actions_cover_every_message() {
+        let e = engine();
+        e.storage
+            .save_account(&Account {
+                id: "a".into(), name: "A".into(), email: "a@x.io".into(), imap_host: "127.0.0.1".into(),
+                imap_port: 1, smtp_host: String::new(), smtp_port: 465, username: "a".into(),
+                auth: AuthKind::Password, color: String::new(),
+            })
+            .unwrap();
+        for (id, uid, parent) in [("m1", 5, ""), ("m2", 6, "<m1@x>")] {
+            let m = Message { id: id.into(), account_id: "a".into(), remote_uid: uid, folder: "inbox".into(),
+                              is_unread: true, message_id: format!("<{}@x>", id), in_reply_to: parent.into(),
+                              subject: "Plan".into(), ..Default::default() };
+            e.storage.insert_local(&m, &[], None).unwrap();
+        }
+        let rows = e.call("list_threads", &json!({"folder": "inbox"})).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["count"], 2);
+        assert_eq!(e.call("counts", &json!({})).unwrap()["inbox_unread"], 1, "one unread conversation");
+
+        e.call("set_read", &json!({"ids": rows[0]["ids"], "read": true})).unwrap();
+        e.call("move", &json!({"ids": rows[0]["ids"], "folder": "archive"})).unwrap();
+        for id in ["m1", "m2"] {
+            let m = e.storage.get_message(id).unwrap().unwrap();
+            assert!(!m.is_unread && m.folder == "archive", "{} was left behind", id);
+        }
+        let thread = e.call("get_thread", &json!({"thread_id": rows[0]["thread_id"]})).unwrap();
+        assert_eq!(thread.as_array().unwrap().len(), 2);
     }
 
     #[test]

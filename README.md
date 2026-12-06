@@ -101,7 +101,7 @@ summary, draft or answer. Summaries are cached locally.
 
 ## Keyboard
 
-`j`/`k` move · `Space` gist · `r`/`a` reply/reply all · `f` forward · `v` formatted/plain · `d` AI draft ·
+`j`/`k` next/previous conversation · `n`/`p` next/previous message in it · `Space` gist · `r`/`a` reply/reply all · `f` forward · `v` formatted/plain · `d` AI draft ·
 `c` compose · `e` archive · `#` delete · `i` back to inbox · `s` star ·
 `u` read/unread · `g` then `i/s/t/a/d` go to folder · `/` search ·
 `Ctrl+R` sync · `Ctrl+,` settings · `?` all shortcuts. Single-key shortcuts
@@ -140,11 +140,7 @@ another directory.
 - **Test against live servers**: Gmail sign-in and sync work on a real
   account. IDLE, SMTP sending and Microsoft 365 sign-in are covered by unit
   tests only so far.
-- **Remote images**: confirm the rich text view loads them once allowed;
-  if not, download them in the background like inline images.
-- **Conversations**: group the message list into threads.
 - **Translations**: Danish strings for the account and settings dialogs.
-- **`mailto:` handler**: register Gist as the system mail app.
 
 ## License
 

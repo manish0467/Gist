@@ -58,6 +58,19 @@ ApplicationWindow {
     readonly property bool inArchiveOrTrash: backend.activeFolder === "archive" || backend.activeFolder === "trash"
     property bool showPlain: false
 
+    // The open conversation around the message being read. Long ones show
+    // the first and last earlier message until "N more" is clicked.
+    readonly property int openIndex: {
+        const c = backend.conversation
+        for (let i = 0; i < c.length; ++i)
+            if (c[i].id === backend.currentThread.id) return i
+        return -1
+    }
+    readonly property var earlier: openIndex > 0 ? backend.conversation.slice(0, openIndex) : []
+    readonly property var later: openIndex >= 0 ? backend.conversation.slice(openIndex + 1) : []
+    property bool showAllEarlier: false
+    readonly property bool foldEarlier: !showAllEarlier && earlier.length > 3
+
     function openLink(link) {
         if (link.toLowerCase().startsWith("mailto:")) composeDialog.openMailto(link)
         else Qt.openUrlExternally(link)
@@ -109,6 +122,7 @@ ApplicationWindow {
         target: backend
         function onActivateRequested() { win.raise(); win.requestActivate() }
         function onMailtoRequested(link) { composeDialog.openMailto(link) }
+        function onSelectedThreadIndexChanged() { win.showAllEarlier = false }
     }
 
     Component.onCompleted: if (!backend.hasAccounts) accountDialog.openNew()
@@ -118,6 +132,8 @@ ApplicationWindow {
     Shortcut { sequence: "Down"; enabled: win.keysEnabled; onActivated: backend.nextThread() }
     Shortcut { sequence: "K"; enabled: win.keysEnabled; onActivated: backend.previousThread() }
     Shortcut { sequence: "Up"; enabled: win.keysEnabled; onActivated: backend.previousThread() }
+    Shortcut { sequence: "N"; enabled: win.keysEnabled; onActivated: backend.stepMessage(1) }
+    Shortcut { sequence: "P"; enabled: win.keysEnabled; onActivated: backend.stepMessage(-1) }
     Shortcut { sequence: "S"; enabled: win.keysEnabled; onActivated: backend.toggleStarCurrent() }
     Shortcut { sequence: "Space"; enabled: win.keysEnabled; onActivated: backend.primaryAction() }
     Shortcut { sequence: "E"; enabled: win.keysEnabled; onActivated: backend.archiveCurrent() }
@@ -207,6 +223,59 @@ ApplicationWindow {
         ToolTip.visible: hovered && tip.length > 0
         ToolTip.text: tip
         ToolTip.delay: 400
+    }
+
+    // A folded message of the open conversation: who, when, its first line.
+    component ConversationRow: T.AbstractButton {
+        id: convRow
+        required property var message
+        Layout.fillWidth: true
+        implicitWidth: implicitContentWidth + leftPadding + rightPadding
+        implicitHeight: implicitContentHeight + topPadding + bottomPadding
+        leftPadding: 10
+        rightPadding: 10
+        topPadding: 9
+        bottomPadding: 9
+        onClicked: backend.openMessage(message.id)
+        background: Rectangle {
+            radius: win.smallCorner
+            color: convRow.hovered || convRow.down ? win.hover : "transparent"
+            border.color: convRow.visualFocus ? theme.accent : "transparent"
+        }
+        contentItem: ColumnLayout {
+            spacing: 2
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Rectangle {
+                    visible: convRow.message.isUnread === true
+                    width: 6; height: 6; radius: 3
+                    color: theme.accent
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: convRow.message.folder === "sent" ? qsTr("You") : convRow.message.senderName
+                    font.weight: convRow.message.isUnread ? Font.DemiBold : Font.Medium
+                    color: win.strong
+                    elide: Text.ElideRight
+                }
+                Glyph { visible: convRow.message.hasAttachments === true; d: win.icons.clip; size: 13; tint: win.faint }
+                Text {
+                    // Messages of one conversation are often on the same day.
+                    text: convRow.message.dateFull
+                    font.pixelSize: 12
+                    font.features: { "tnum": 1 }
+                    color: win.faint
+                }
+            }
+            Text {
+                Layout.fillWidth: true
+                text: convRow.message.snippet
+                font.pixelSize: 13
+                color: win.dim
+                elide: Text.ElideRight
+            }
+        }
     }
 
     // A quiet text button: the default for secondary actions.
@@ -577,7 +646,10 @@ ApplicationWindow {
                                     spacing: 6
                                     Text {
                                         Layout.fillWidth: true
-                                        text: backend.activeFolder === "sent" ? qsTr("To: %1").arg(threadDelegate.modelData.to) : threadDelegate.modelData.senderName
+                                        // The message count of a conversation follows the name, quieter.
+                                        text: win.escapeHtml(backend.activeFolder === "sent" ? qsTr("To: %1").arg(threadDelegate.modelData.to) : threadDelegate.modelData.senderName)
+                                              + (threadDelegate.modelData.count > 1 ? "&nbsp;&nbsp;<font color=\"" + win.faint + "\">" + threadDelegate.modelData.count + "</font>" : "")
+                                        textFormat: Text.StyledText
                                         font.weight: threadDelegate.unread ? Font.DemiBold : Font.Medium
                                         color: win.strong
                                         elide: Text.ElideRight
@@ -676,7 +748,9 @@ ApplicationWindow {
                         spacing: 12
                         TextEdit {
                             Layout.fillWidth: true
-                            text: backend.currentThread.subject || ""
+                            // A conversation is headed by the subject it started with.
+                            text: (backend.conversation.length > 1 ? backend.conversation[0].subject
+                                                                   : backend.currentThread.subject) || ""
                             font.pixelSize: 24
                             font.weight: Font.DemiBold
                             font.letterSpacing: -0.3
@@ -700,12 +774,45 @@ ApplicationWindow {
                         }
                     }
 
+                    // Earlier messages of the conversation, folded.
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 14
+                        Layout.leftMargin: -10
+                        Layout.rightMargin: -10
+                        spacing: 0
+                        visible: win.earlier.length > 0
+                        Repeater {
+                            model: win.foldEarlier ? win.earlier.slice(0, 1) : win.earlier
+                            delegate: ConversationRow { required property var modelData; message: modelData }
+                        }
+                        Link {
+                            Layout.leftMargin: 4
+                            visible: win.foldEarlier
+                            text: win.earlier.length - 2 === 1 ? qsTr("1 more message")
+                                                                : qsTr("%1 more messages").arg(win.earlier.length - 2)
+                            onClicked: win.showAllEarlier = true
+                        }
+                        Repeater {
+                            model: win.foldEarlier ? win.earlier.slice(-1) : []
+                            delegate: ConversationRow { required property var modelData; message: modelData }
+                        }
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 6
+                        visible: win.earlier.length > 0
+                        height: 1
+                        color: win.line
+                    }
+
                     RowLayout {
                         Layout.fillWidth: true
                         Layout.topMargin: 14
                         spacing: 8
                         Text {
-                            text: backend.currentThread.senderName || ""
+                            text: backend.currentThread.folder === "sent" && win.earlier.length + win.later.length > 0
+                                  ? qsTr("You") : backend.currentThread.senderName || ""
                             font.pixelSize: 14
                             font.weight: Font.DemiBold
                             color: win.strong
@@ -1006,6 +1113,27 @@ ApplicationWindow {
                         selectionColor: win.selected
                         selectedTextColor: win.strong
                         activeFocusOnPress: false
+                    }
+
+                    // Later messages of the conversation, folded.
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 32
+                        visible: win.later.length > 0
+                        height: 1
+                        color: win.line
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 6
+                        Layout.leftMargin: -10
+                        Layout.rightMargin: -10
+                        spacing: 0
+                        visible: win.later.length > 0
+                        Repeater {
+                            model: win.later
+                            delegate: ConversationRow { required property var modelData; message: modelData }
+                        }
                     }
                 }
 
@@ -1684,7 +1812,8 @@ ApplicationWindow {
 
             Repeater {
                 model: [
-                    { "key": "J / K", "desc": qsTr("Next / previous message") },
+                    { "key": "J / K", "desc": qsTr("Next / previous conversation") },
+                    { "key": "N / P", "desc": qsTr("Next / previous message in the conversation") },
                     { "key": "Space", "desc": qsTr("Get the gist (AI summary)") },
                     { "key": "R / A", "desc": qsTr("Reply / reply all") },
                     { "key": "F", "desc": qsTr("Forward (with attachments)") },

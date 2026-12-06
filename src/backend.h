@@ -26,7 +26,10 @@ class Backend : public QObject {
     Q_PROPERTY(bool hasAccounts READ hasAccounts NOTIFY accountsChanged)
     Q_PROPERTY(QVariantList threads READ threads NOTIFY threadsChanged)
     Q_PROPERTY(int selectedThreadIndex READ selectedThreadIndex NOTIFY selectedThreadIndexChanged)
+    // The selected conversation's row merged with the message open in it.
     Q_PROPERTY(QVariantMap currentThread READ currentThread NOTIFY currentThreadChanged)
+    // The selected conversation's messages, oldest first.
+    Q_PROPERTY(QVariantList conversation READ conversation NOTIFY currentThreadChanged)
     Q_PROPERTY(QString searchQuery READ searchQuery WRITE setSearchQuery NOTIFY searchQueryChanged)
     Q_PROPERTY(bool isAiBusy READ isAiBusy NOTIFY aiChanged)
     Q_PROPERTY(QString aiSummary READ aiSummary NOTIFY aiChanged)
@@ -51,6 +54,7 @@ public:
     QVariantList threads() const { return m_threads; }
     int selectedThreadIndex() const { return m_selectedThreadIndex; }
     QVariantMap currentThread() const;
+    QVariantList conversation() const { return m_conversation; }
     QString searchQuery() const { return m_searchQuery; }
     void setSearchQuery(const QString &query);
     bool isAiBusy() const { return m_aiBusy; }
@@ -72,6 +76,10 @@ public:
     Q_INVOKABLE void selectThread(int index);
     Q_INVOKABLE void nextThread();
     Q_INVOKABLE void previousThread();
+    // Opens another message of the selected conversation.
+    Q_INVOKABLE void openMessage(const QString &id);
+    // Opens the next or previous message of the conversation (+1 / -1).
+    Q_INVOKABLE void stepMessage(int delta);
     Q_INVOKABLE void toggleStarCurrent();
     Q_INVOKABLE void toggleReadCurrent();
     Q_INVOKABLE void archiveCurrent();
@@ -148,7 +156,15 @@ private:
     // Runs a core command. On failure returns an invalid QJsonValue and sets *error.
     QJsonValue call(const char *method, const QJsonValue &params = {}, QString *error = nullptr) const;
     void reloadAccounts();
+    // keepId selects a conversation by its thread id or by one of its message
+    // ids (then that message is opened).
     void reloadThreads(const QString &keepId = {});
+    // Loads the selected conversation's messages and picks the one to open.
+    void loadConversation(const QString &preferId = {});
+    // Ids of the selected conversation that archive and delete act on.
+    QStringList actionIds() const;
+    QVariantMap selectedRow() const;
+    void markConversationRead();
     void reloadCounts();
     void loadCurrentAi();
     void loadDetail(bool allowRemote = false);
@@ -164,7 +180,9 @@ private:
     int m_selectedThreadIndex = -1;
     QVariantList m_accounts;
     QVariantList m_threads;
-    QVariantMap m_detail; // body, html, attachments of the selected message
+    QVariantList m_conversation; // messages of the selected conversation, oldest first
+    QString m_openId;            // the message open in it
+    QVariantMap m_detail; // body, html, attachments of the open message
     int m_unread = 0;
     int m_starred = 0;
 

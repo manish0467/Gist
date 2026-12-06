@@ -223,6 +223,7 @@ pub fn parse_message(
             is_important,
             summary: String::new(),
             partial: false,
+            thread_id: String::new(),
         },
         attachments,
     })

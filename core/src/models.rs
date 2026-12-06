@@ -89,6 +89,26 @@ pub struct Message {
     /// when synced); the rest is downloaded when the message is opened.
     #[serde(default)]
     pub partial: bool,
+    /// The conversation this message belongs to (see Storage::assign_thread).
+    #[serde(default)]
+    pub thread_id: String,
+}
+
+/// One row of the conversation list: the newest message of the conversation
+/// in the folder being viewed, and what is true of the conversation as a whole.
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadRow {
+    #[serde(flatten)]
+    pub latest: Message,
+    /// Messages in the conversation, replies you sent included.
+    pub count: u32,
+    /// Some message of the conversation in this folder is unread.
+    pub unread: bool,
+    pub starred: bool,
+    pub attachments: bool,
+    /// The conversation's messages in this folder, newest first. Archive and
+    /// delete act on these.
+    pub ids: Vec<String>,
 }
 
 /// Metadata of one MIME attachment. `idx` is its position in mail-parser's

@@ -1,9 +1,9 @@
-use crate::models::{Account, Attachment, AuthKind, Message};
+use crate::models::{Account, Attachment, AuthKind, Message, ThreadRow};
 use rusqlite::{params, Connection, OptionalExtension, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 /// Raw sources above this size are not kept; attachments of such messages are
 /// fetched from the server when opened.
@@ -11,12 +11,12 @@ pub const MAX_STORED_RAW: usize = 25 * 1024 * 1024;
 
 const MESSAGE_COLUMNS: &str = "id, account_id, remote_uid, message_id, in_reply_to, refs, sender_name, \
      sender_email, to_addrs, cc_addrs, subject, snippet, body, date, date_ts, folder, is_unread, \
-     is_starred, is_important, summary, body_html, has_attachments, partial";
+     is_starred, is_important, summary, body_html, has_attachments, partial, thread_id";
 
 /// Same shape as MESSAGE_COLUMNS without the (large) bodies, for list views.
 const LIST_COLUMNS: &str = "id, account_id, remote_uid, message_id, in_reply_to, refs, sender_name, \
      sender_email, to_addrs, cc_addrs, subject, snippet, '', date, date_ts, folder, is_unread, \
-     is_starred, is_important, summary, '', has_attachments, partial";
+     is_starred, is_important, summary, '', has_attachments, partial, thread_id";
 
 /// A queued change that still has to be pushed to the IMAP server.
 #[derive(Debug, Clone)]
@@ -139,7 +139,11 @@ impl Storage {
                 summary TEXT NOT NULL DEFAULT '',
                 body_html TEXT NOT NULL DEFAULT '',
                 has_attachments INTEGER NOT NULL DEFAULT 0,
-                partial INTEGER NOT NULL DEFAULT 0
+                partial INTEGER NOT NULL DEFAULT 0,
+                thread_id TEXT NOT NULL DEFAULT '',
+                -- The subject without Re:/Fwd: (normalize_subject), to group
+                -- replies that lack In-Reply-To and References.
+                subject_key TEXT NOT NULL DEFAULT ''
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_remote
                 ON messages(account_id, folder, remote_uid) WHERE remote_uid > 0;
@@ -212,6 +216,34 @@ impl Storage {
         if !has_partial {
             conn.execute_batch("ALTER TABLE messages ADD COLUMN partial INTEGER NOT NULL DEFAULT 0;")?;
         }
+
+        // v5: conversations. Existing mail is grouped once, oldest first.
+        let has_thread: bool = conn
+            .query_row("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'thread_id'", [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !has_thread {
+            conn.execute_batch(
+                "ALTER TABLE messages ADD COLUMN thread_id TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE messages ADD COLUMN subject_key TEXT NOT NULL DEFAULT '';",
+            )?;
+            let subjects: Vec<(String, String)> = {
+                let mut stmt = conn.prepare("SELECT id, subject FROM messages")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<Result<_>>()?
+            };
+            conn.execute_batch("BEGIN")?;
+            for (id, subject) in subjects {
+                conn.execute("UPDATE messages SET subject_key = ?2 WHERE id = ?1", params![id, normalize_subject(&subject)])?;
+            }
+            conn.execute_batch("COMMIT")?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
+             CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(account_id, in_reply_to);
+             CREATE INDEX IF NOT EXISTS idx_messages_subject ON messages(account_id, subject_key, date_ts);",
+        )?;
+        Self::backfill_threads(conn)?;
 
         conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))?;
         Ok(legacy)
@@ -329,8 +361,8 @@ impl Storage {
     fn insert(conn: &Connection, msg: &Message, attachments: &[Attachment], raw: Option<&[u8]>) -> Result<()> {
         conn.execute(
             &format!(
-                "INSERT OR REPLACE INTO messages ({}) VALUES
-                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                "INSERT OR REPLACE INTO messages ({}, subject_key) VALUES
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
                 MESSAGE_COLUMNS
             ),
             params![
@@ -357,6 +389,8 @@ impl Storage {
                 msg.body_html,
                 msg.has_attachments,
                 msg.partial,
+                Self::assign_thread(conn, msg)?,
+                normalize_subject(&msg.subject),
             ],
         )?;
         conn.execute("DELETE FROM attachments WHERE message_id = ?1", [&msg.id])?;
@@ -553,7 +587,8 @@ impl Storage {
     pub fn counts(&self) -> Result<(i64, i64)> {
         let conn = self.conn.lock().unwrap();
         let unread = conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE folder = 'inbox' AND is_unread = 1",
+            // Conversations, as the Inbox lists them.
+            "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE folder = 'inbox' AND is_unread = 1",
             [],
             |r| r.get(0),
         )?;
@@ -608,7 +643,202 @@ impl Storage {
             body_html: row.get(20)?,
             has_attachments: row.get(21)?,
             partial: row.get(22)?,
+            thread_id: row.get(23)?,
         })
+    }
+
+    // ---------------------------------------------------------- conversations
+
+    /// The conversation a new message joins: that of a message it replies to
+    /// or references, of another copy of it (Sent, a move), or of a reply to
+    /// it that was synced first. Conversations it links are merged. A reply
+    /// without those headers ("Re: …") joins a message with the same subject
+    /// from the 60 days around it, sent by or to the same person. Otherwise
+    /// the message starts its own conversation, named after its id.
+    fn assign_thread(conn: &Connection, msg: &Message) -> Result<String> {
+        let mut found: Vec<String> = Vec::new();
+
+        let mut ids = message_ids(&msg.references);
+        ids.extend(message_ids(&msg.in_reply_to));
+        ids.extend(message_ids(&msg.message_id));
+        ids.sort();
+        ids.dedup();
+        let mut by_id = conn.prepare_cached(
+            "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id = ?2 AND id != ?3 AND thread_id != ''",
+        )?;
+        for mid in &ids {
+            for t in by_id.query_map(params![msg.account_id, mid, msg.id], |r| r.get::<_, String>(0))? {
+                found.push(t?);
+            }
+        }
+        if !msg.message_id.is_empty() {
+            let mut replies = conn.prepare_cached(
+                "SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2 AND id != ?3 AND thread_id != ''",
+            )?;
+            for t in replies.query_map(params![msg.account_id, msg.message_id, msg.id], |r| r.get::<_, String>(0))? {
+                found.push(t?);
+            }
+        }
+
+        if found.is_empty() && is_reply_subject(&msg.subject) {
+            let base = normalize_subject(&msg.subject);
+            if base.chars().count() >= 3 {
+                const WINDOW: i64 = 60 * 24 * 3600;
+                let mut same = conn.prepare_cached(
+                    "SELECT thread_id, sender_email, to_addrs, cc_addrs FROM messages
+                     WHERE account_id = ?1 AND subject_key = ?5 AND date_ts BETWEEN ?3 AND ?4
+                       AND id != ?2 AND thread_id != '' ORDER BY date_ts DESC LIMIT 50",
+                )?;
+                let me = msg.sender_email.to_lowercase();
+                let mine = format!("{} {}", msg.to_addrs, msg.cc_addrs).to_lowercase();
+                let rows = same.query_map(
+                    params![msg.account_id, msg.id, msg.date_ts - WINDOW, msg.date_ts + WINDOW, base],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?)),
+                )?;
+                for row in rows {
+                    let (thread, sender, to, cc) = row?;
+                    let theirs = format!("{} {}", to, cc).to_lowercase();
+                    let sender = sender.to_lowercase();
+                    let related = (!me.is_empty() && (sender == me || theirs.contains(&me)))
+                        || (!sender.is_empty() && mine.contains(&sender));
+                    if related {
+                        found.push(thread);
+                        break;
+                    }
+                }
+            }
+        }
+
+        found.sort();
+        found.dedup();
+        match found.split_first() {
+            None => Ok(msg.id.clone()),
+            Some((keep, rest)) => {
+                for other in rest {
+                    conn.execute("UPDATE messages SET thread_id = ?1 WHERE thread_id = ?2", params![keep, other])?;
+                }
+                Ok(keep.clone())
+            }
+        }
+    }
+
+    /// Groups messages stored before v5, oldest first so replies find the
+    /// messages they answer.
+    fn backfill_threads(conn: &Connection) -> Result<()> {
+        let pending: Vec<Message> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {} FROM messages WHERE thread_id = '' ORDER BY date_ts ASC, rowid ASC",
+                LIST_COLUMNS
+            ))?;
+            let rows = stmt.query_map([], Self::row_to_message)?;
+            rows.collect::<Result<_>>()?
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        conn.execute_batch("BEGIN")?;
+        for msg in &pending {
+            let thread = Self::assign_thread(conn, msg)?;
+            conn.execute("UPDATE messages SET thread_id = ?2 WHERE id = ?1", params![msg.id, thread])?;
+        }
+        conn.execute_batch("COMMIT")
+    }
+
+    /// The conversation list of a folder ("starred" and "all" work as in
+    /// get_messages). `query` keeps conversations with a matching message.
+    pub fn list_threads(&self, folder: &str, query: &str, limit: u32) -> Result<Vec<ThreadRow>> {
+        let conn = self.conn.lock().unwrap();
+        let view = match folder {
+            "all" => "?1 = ?1",
+            "starred" => "?1 = ?1 AND is_starred = 1 AND folder != 'trash'",
+            _ => "folder = ?1",
+        };
+
+        let in_view: Vec<Message> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {} FROM messages WHERE {} ORDER BY date_ts DESC, rowid DESC",
+                LIST_COLUMNS, view
+            ))?;
+            let rows = stmt.query_map([folder], Self::row_to_message)?;
+            rows.collect::<Result<_>>()?
+        };
+
+        let matching: Option<HashSet<String>> = if query.is_empty() {
+            None
+        } else {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT DISTINCT thread_id FROM messages WHERE {} AND (subject LIKE ?2 ESCAPE '\\'
+                   OR sender_name LIKE ?2 ESCAPE '\\' OR sender_email LIKE ?2 ESCAPE '\\' OR body LIKE ?2 ESCAPE '\\')",
+                view
+            ))?;
+            let pattern = format!("%{}%", like_escape(query));
+            let rows = stmt.query_map(params![folder, pattern], |r| r.get::<_, String>(0))?;
+            Some(rows.collect::<Result<_>>()?)
+        };
+
+        let mut whole = conn.prepare_cached(
+            "SELECT COUNT(*), MAX(is_starred), MAX(has_attachments) FROM messages
+             WHERE thread_id = ?1 AND (folder = 'trash') = ?2",
+        )?;
+        let mut out: Vec<ThreadRow> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for msg in in_view {
+            if matching.as_ref().is_some_and(|m| !m.contains(&msg.thread_id)) {
+                continue;
+            }
+            if let Some(&i) = index.get(&msg.thread_id) {
+                let row = &mut out[i];
+                row.unread |= msg.is_unread;
+                row.ids.push(msg.id);
+                continue;
+            }
+            if out.len() >= limit as usize {
+                continue;
+            }
+            // Size, stars and files of the whole conversation, outside Trash
+            // (or only in Trash when that is the folder shown).
+            let (count, starred, attachments) = whole
+                .query_row(params![msg.thread_id, folder == "trash"], |r| {
+                    Ok((r.get::<_, u32>(0)?, r.get::<_, Option<bool>>(1)?, r.get::<_, Option<bool>>(2)?))
+                })
+                .map(|(n, s, a)| (n, s.unwrap_or(false), a.unwrap_or(false)))?;
+            index.insert(msg.thread_id.clone(), out.len());
+            out.push(ThreadRow {
+                count,
+                unread: msg.is_unread,
+                starred: starred || msg.is_starred,
+                attachments: attachments || msg.has_attachments,
+                ids: vec![msg.id.clone()],
+                latest: msg,
+            });
+        }
+        for row in &mut out {
+            row.count = row.count.max(row.ids.len() as u32);
+        }
+        Ok(out)
+    }
+
+    /// A conversation's messages, oldest first, without bodies. Trash is left
+    /// out unless `trash` is set, then it is all that is shown. A message kept
+    /// in two folders appears once.
+    pub fn get_thread(&self, thread_id: &str, trash: bool) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM messages WHERE thread_id = ?1 AND (folder = 'trash') = ?2
+             ORDER BY date_ts ASC, rowid ASC",
+            LIST_COLUMNS
+        ))?;
+        let rows = stmt.query_map(params![thread_id, trash], Self::row_to_message)?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for m in rows {
+            let m = m?;
+            if m.message_id.is_empty() || seen.insert(m.message_id.clone()) {
+                out.push(m);
+            }
+        }
+        Ok(out)
     }
 
     // ----------------------------------------------------------------- folders
@@ -692,6 +922,50 @@ impl Storage {
         )?;
         Ok(())
     }
+}
+
+/// The <message-ids> in a Message-ID, In-Reply-To or References header.
+fn message_ids(header: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = header;
+    while let Some(start) = rest.find('<') {
+        match rest[start..].find('>') {
+            Some(len) if len > 1 => {
+                out.push(rest[start..start + len + 1].to_string());
+                rest = &rest[start + len + 1..];
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+const REPLY_PREFIXES: [&str; 7] = ["re:", "fwd:", "fw:", "aw:", "sv:", "vs:", "antw:"];
+
+fn is_reply_subject(subject: &str) -> bool {
+    let s = subject.trim_start().to_lowercase();
+    REPLY_PREFIXES.iter().any(|p| s.starts_with(p))
+}
+
+/// The subject without "Re:", "Fwd:" and the like, lowercase, single-spaced.
+fn normalize_subject(subject: &str) -> String {
+    let mut s = subject.trim().to_lowercase();
+    loop {
+        let before = s.len();
+        for p in REPLY_PREFIXES {
+            if let Some(rest) = s.strip_prefix(p) {
+                s = rest.trim_start().to_string();
+            }
+        }
+        if s.len() == before {
+            break;
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
 #[cfg(test)]
@@ -813,6 +1087,114 @@ mod tests {
         let old = s.get_message("a:inbox:1").unwrap().unwrap();
         assert!(!old.partial, "mail synced before v4 was fetched whole");
         assert_eq!(s.get_messages("inbox", "", 10).unwrap().len(), 1);
+    }
+
+    fn reply(acc: &str, folder: &str, uid: u32, mid: &str, parent: &str, ts: i64) -> Message {
+        Message { in_reply_to: parent.into(), references: parent.into(), subject: "Re: Plan".into(), ..msg(acc, folder, uid, mid, ts) }
+    }
+
+    #[test]
+    fn replies_join_the_conversation_they_answer() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        s.upsert_synced(&Message { subject: "Plan".into(), ..msg("a", "inbox", 1, "<root@x>", 100) }, &[], None).unwrap();
+        s.upsert_synced(&msg("a", "inbox", 2, "<other@x>", 150), &[], None).unwrap();
+        // Your reply, in Sent, and their answer to it.
+        s.upsert_synced(&reply("a", "sent", 1, "<me@x>", "<root@x>", 200), &[], None).unwrap();
+        s.upsert_synced(&reply("a", "inbox", 3, "<back@x>", "<me@x>", 300), &[], None).unwrap();
+
+        let rows = s.list_threads("inbox", "", 50).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].latest.remote_uid, 3, "newest message of the conversation leads the row");
+        assert_eq!(rows[0].count, 3, "the sent reply counts");
+        assert_eq!(rows[0].ids, vec!["a:inbox:3".to_string(), "a:inbox:1".to_string()], "only inbox ids are acted on");
+        assert!(rows[0].unread);
+
+        let thread = s.get_thread(&rows[0].latest.thread_id, false).unwrap();
+        let order: Vec<_> = thread.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(order, vec!["<root@x>", "<me@x>", "<back@x>"]);
+
+        // The Sent folder shows the same conversation once.
+        let sent = s.list_threads("sent", "", 50).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].count, 3);
+    }
+
+    #[test]
+    fn a_message_synced_after_its_reply_merges_both() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        s.upsert_synced(&reply("a", "inbox", 5, "<r2@x>", "<r1@x>", 300), &[], None).unwrap();
+        s.upsert_synced(&reply("a", "inbox", 4, "<r1@x>", "<zz-root@x>", 200), &[], None).unwrap();
+        s.upsert_synced(&Message { subject: "Plan".into(), ..msg("a", "archive", 9, "<zz-root@x>", 100) }, &[], None).unwrap();
+        let rows = s.list_threads("all", "", 50).unwrap();
+        assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| &r.latest.thread_id).collect::<Vec<_>>());
+        assert_eq!(rows[0].count, 3);
+    }
+
+    #[test]
+    fn headerless_replies_group_by_subject_and_person() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        let day = 24 * 3600;
+        s.upsert_synced(&Message { subject: "Dinner on Saturday?".into(), ..msg("a", "inbox", 1, "<d1@x>", 10 * day) }, &[], None).unwrap();
+        // Same person, "Re:", no In-Reply-To: joins.
+        s.upsert_synced(&Message { subject: "RE: re: Dinner  on Saturday?".into(), ..msg("a", "inbox", 2, "<d2@x>", 11 * day) }, &[], None).unwrap();
+        // Same subject from someone else: separate.
+        s.upsert_synced(&Message { subject: "Re: Dinner on Saturday?".into(), sender_email: "eve@example.com".into(),
+                                   ..msg("a", "inbox", 3, "<d3@x>", 12 * day) }, &[], None).unwrap();
+        // No "Re:": a new conversation even with the same subject.
+        s.upsert_synced(&Message { subject: "Dinner on Saturday?".into(), ..msg("a", "inbox", 4, "<d4@x>", 13 * day) }, &[], None).unwrap();
+        let counts: Vec<u32> = s.list_threads("inbox", "", 50).unwrap().iter().map(|r| r.count).collect();
+        assert_eq!(counts, vec![1, 1, 2]);
+    }
+
+    #[test]
+    fn search_and_trash_keep_conversations_apart() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        s.upsert_synced(&Message { subject: "Plan".into(), ..msg("a", "inbox", 1, "<root@x>", 100) }, &[], None).unwrap();
+        s.upsert_synced(&Message { body: "budget numbers".into(), ..reply("a", "inbox", 2, "<b@x>", "<root@x>", 200) }, &[], None).unwrap();
+        let found = s.list_threads("inbox", "budget", 50).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].ids.len(), 2, "the whole conversation comes along");
+        assert!(s.list_threads("inbox", "nothing like this", 50).unwrap().is_empty());
+
+        s.move_local("a:inbox:2", "trash").unwrap();
+        assert_eq!(s.list_threads("inbox", "", 50).unwrap()[0].count, 1, "trashed replies are not counted");
+        let thread_id = s.get_message("a:inbox:1").unwrap().unwrap().thread_id;
+        assert_eq!(s.get_thread(&thread_id, true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrates_v4_database_into_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4.db");
+        {
+            let s = Storage::new(path.to_str().unwrap()).unwrap();
+            s.save_account(&account("a")).unwrap();
+            s.upsert_synced(&reply("a", "inbox", 2, "<r@x>", "<root@x>", 200), &[], None).unwrap();
+            s.upsert_synced(&msg("a", "inbox", 1, "<root@x>", 100), &[], None).unwrap();
+            let c = s.conn.lock().unwrap();
+            c.execute_batch(
+                "DROP INDEX idx_messages_thread; DROP INDEX idx_messages_subject;
+                 ALTER TABLE messages DROP COLUMN thread_id; ALTER TABLE messages DROP COLUMN subject_key;
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+        let s = Storage::new(path.to_str().unwrap()).unwrap();
+        let rows = s.list_threads("inbox", "", 50).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].count, 2);
+    }
+
+    #[test]
+    fn subjects_and_ids_are_read_loosely() {
+        assert_eq!(normalize_subject("  Re: FWD:  Lunch   plans "), "lunch plans");
+        assert!(is_reply_subject("Aw: Hallo") && !is_reply_subject("Return policy"));
+        assert_eq!(message_ids("<a@x> <b@y>,<c@z>"), vec!["<a@x>", "<b@y>", "<c@z>"]);
+        assert!(message_ids("no ids here <>").is_empty());
     }
 
     #[test]

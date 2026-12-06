@@ -53,6 +53,20 @@ QVariantMap toUi(const QJsonObject &o, const QHash<QString, QString> &accountCol
     m["summary"] = o.value("summary").toString();
     m["messageId"] = o.value("message_id").toString();
     m["references"] = o.value("references").toString();
+    m["threadId"] = o.value("thread_id").toString();
+    m["partialPreview"] = o.value("partial").toBool();
+    // Conversation rows (list_threads) also say what holds for the whole
+    // conversation.
+    if (o.contains("count")) {
+        m["count"] = o.value("count").toInt();
+        m["isUnread"] = o.value("unread").toBool();
+        m["isStarred"] = o.value("starred").toBool();
+        m["hasAttachments"] = o.value("attachments").toBool();
+        QStringList ids;
+        for (const auto &v : o.value("ids").toArray())
+            ids.append(v.toString());
+        m["ids"] = ids;
+    }
     return m;
 }
 
@@ -160,14 +174,15 @@ void Backend::reloadAccounts() {
 }
 
 void Backend::reloadThreads(const QString &keepId) {
-    const QString selected = keepId.isEmpty() ? currentId() : keepId;
+    const QString selected = keepId.isEmpty() ? selectedRow().value("threadId").toString() : keepId;
+    const QString previousThread = selectedRow().value("threadId").toString();
     const int previousIndex = m_selectedThreadIndex;
 
     QHash<QString, QString> colors;
     for (const auto &a : m_accounts)
         colors.insert(a.toMap().value("id").toString(), a.toMap().value("color").toString());
 
-    const QJsonValue list = call("list_messages", QJsonObject{
+    const QJsonValue list = call("list_threads", QJsonObject{
         {"folder", m_activeFolder}, {"query", m_searchQuery}, {"limit", 1000}});
     m_threads.clear();
     for (const auto &v : list.toArray())
@@ -175,27 +190,106 @@ void Backend::reloadThreads(const QString &keepId) {
 
     int index = -1;
     for (int i = 0; i < m_threads.size() && !selected.isEmpty(); ++i) {
-        if (m_threads[i].toMap().value("id").toString() == selected) {
+        const QVariantMap t = m_threads[i].toMap();
+        if (t.value("threadId").toString() == selected || t.value("ids").toStringList().contains(selected)) {
             index = i;
             break;
         }
     }
-    // The selected thread left this view (archived, deleted): stay at the same
-    // position so j/k flow continues naturally.
+    // The selected conversation left this view (archived, deleted): stay at
+    // the same position so j/k flow continues naturally.
     if (index < 0 && !m_threads.isEmpty())
         index = qBound(0, previousIndex, int(m_threads.size()) - 1);
     if (m_threads.isEmpty())
         index = -1;
 
-    const bool selectionChanged = selected != (index >= 0 ? m_threads[index].toMap().value("id").toString() : QString());
     m_selectedThreadIndex = index;
+    const QString nowThread = selectedRow().value("threadId").toString();
     emit threadsChanged();
     emit selectedThreadIndexChanged();
-    emit currentThreadChanged();
-    if (selectionChanged || m_detail.value("id").toString() != currentId()) {
+    if (nowThread != previousThread) {
+        m_openId.clear();
+        loadConversation(keepId);
         loadCurrentAi();
         loadDetail();
+    } else {
+        // Same conversation: new replies may have arrived. Keep what is open,
+        // unless a specific message was asked for.
+        const QString open = m_openId;
+        loadConversation(keepId.isEmpty() ? open : keepId);
+        if (m_openId != open) {
+            loadCurrentAi();
+            loadDetail();
+        }
+        emit currentThreadChanged();
     }
+}
+
+QVariantMap Backend::selectedRow() const {
+    if (m_selectedThreadIndex < 0 || m_selectedThreadIndex >= m_threads.size())
+        return {};
+    return m_threads[m_selectedThreadIndex].toMap();
+}
+
+void Backend::loadConversation(const QString &preferId) {
+    m_conversation.clear();
+    const QVariantMap row = selectedRow();
+    if (row.isEmpty()) {
+        m_openId.clear();
+        return;
+    }
+    QHash<QString, QString> colors;
+    for (const auto &a : m_accounts)
+        colors.insert(a.toMap().value("id").toString(), a.toMap().value("color").toString());
+    const QJsonValue list = call("get_thread", QJsonObject{
+        {"thread_id", row.value("threadId").toString()}, {"trash", m_activeFolder == "trash"}});
+    for (const auto &v : list.toArray())
+        m_conversation.append(toUi(v.toObject(), colors));
+    if (m_conversation.isEmpty())
+        m_conversation.append(row); // not stored any more; show what the list has
+
+    auto has = [this](const QString &id) {
+        for (const auto &v : m_conversation)
+            if (v.toMap().value("id").toString() == id)
+                return true;
+        return false;
+    };
+    if (!preferId.isEmpty() && has(preferId)) {
+        m_openId = preferId;
+        return;
+    }
+    // Open the first unread message, else the newest one you did not send,
+    // else the newest.
+    m_openId.clear();
+    for (const auto &v : m_conversation) {
+        const QVariantMap m = v.toMap();
+        if (m.value("isUnread").toBool()) {
+            m_openId = m.value("id").toString();
+            return;
+        }
+    }
+    for (auto it = m_conversation.crbegin(); it != m_conversation.crend(); ++it) {
+        if (it->toMap().value("folder").toString() != "sent") {
+            m_openId = it->toMap().value("id").toString();
+            return;
+        }
+    }
+    m_openId = m_conversation.last().toMap().value("id").toString();
+}
+
+QStringList Backend::actionIds() const {
+    // In a folder: the conversation's messages in that folder. In Starred:
+    // everything except what you sent.
+    QStringList ids;
+    for (const auto &v : m_conversation) {
+        const QVariantMap m = v.toMap();
+        const QString folder = m.value("folder").toString();
+        if (m_activeFolder == "starred" ? folder != "sent" && folder != "trash" : folder == m_activeFolder)
+            ids.append(m.value("id").toString());
+    }
+    if (ids.isEmpty())
+        ids = selectedRow().value("ids").toStringList();
+    return ids;
 }
 
 void Backend::reloadCounts() {
@@ -206,9 +300,22 @@ void Backend::reloadCounts() {
 }
 
 QVariantMap Backend::currentThread() const {
-    if (m_selectedThreadIndex < 0 || m_selectedThreadIndex >= m_threads.size())
+    const QVariantMap row = selectedRow();
+    if (row.isEmpty())
         return {};
-    QVariantMap t = m_threads[m_selectedThreadIndex].toMap();
+    QVariantMap t = row;
+    for (const auto &v : m_conversation) {
+        const QVariantMap m = v.toMap();
+        if (m.value("id").toString() == m_openId) {
+            for (auto it = m.cbegin(); it != m.cend(); ++it)
+                t.insert(it.key(), it.value());
+            break;
+        }
+    }
+    // The star and the unread state belong to the conversation.
+    t["isStarred"] = row.value("isStarred");
+    t["isUnread"] = row.value("isUnread");
+    t["count"] = row.value("count");
     if (m_detail.value("id") == t.value("id")) {
         for (auto it = m_detail.cbegin(); it != m_detail.cend(); ++it)
             t.insert(it.key(), it.value());
@@ -218,9 +325,7 @@ QVariantMap Backend::currentThread() const {
 
 void Backend::loadDetail(bool allowRemote) {
     m_detail.clear();
-    const QString id = m_selectedThreadIndex >= 0 && m_selectedThreadIndex < m_threads.size()
-                           ? m_threads[m_selectedThreadIndex].toMap().value("id").toString()
-                           : QString();
+    const QString id = m_openId;
     if (!id.isEmpty()) {
         const QJsonObject d = call("get_message", QJsonObject{{"id", id}, {"allow_remote", allowRemote}}).toObject();
         if (!d.isEmpty()) {
@@ -256,7 +361,7 @@ void Backend::retryLoad() {
 }
 
 QString Backend::currentId() const {
-    return currentThread().value("id").toString();
+    return m_openId;
 }
 
 void Backend::loadCurrentAi() {
@@ -303,20 +408,57 @@ void Backend::selectThread(int index) {
     const bool changed = index != m_selectedThreadIndex;
     m_selectedThreadIndex = index;
     emit selectedThreadIndexChanged();
-    emit currentThreadChanged();
     if (changed) {
+        loadConversation();
         loadCurrentAi();
         loadDetail();
     }
+    markConversationRead();
+}
 
-    QVariantMap t = m_threads[index].toMap();
-    if (t.value("isUnread").toBool()) {
-        call("set_read", QJsonObject{{"id", t.value("id").toString()}, {"read", true}});
-        t["isUnread"] = false;
-        m_threads[index] = t;
-        emit threadsChanged();
-        emit currentThreadChanged();
-        reloadCounts();
+void Backend::markConversationRead() {
+    QStringList unread;
+    for (int i = 0; i < m_conversation.size(); ++i) {
+        QVariantMap m = m_conversation[i].toMap();
+        if (m.value("isUnread").toBool()) {
+            unread.append(m.value("id").toString());
+            m["isUnread"] = false;
+            m_conversation[i] = m;
+        }
+    }
+    QVariantMap row = selectedRow();
+    if (unread.isEmpty() && !row.value("isUnread").toBool())
+        return;
+    if (!unread.isEmpty())
+        call("set_read", QJsonObject{{"ids", QJsonArray::fromStringList(unread)}, {"read", true}});
+    row["isUnread"] = false;
+    m_threads[m_selectedThreadIndex] = row;
+    emit threadsChanged();
+    emit currentThreadChanged();
+    reloadCounts();
+}
+
+void Backend::openMessage(const QString &id) {
+    if (id == m_openId)
+        return;
+    for (const auto &v : m_conversation) {
+        if (v.toMap().value("id").toString() == id) {
+            m_openId = id;
+            loadCurrentAi();
+            loadDetail();
+            return;
+        }
+    }
+}
+
+void Backend::stepMessage(int delta) {
+    for (int i = 0; i < m_conversation.size(); ++i) {
+        if (m_conversation[i].toMap().value("id").toString() == m_openId) {
+            const int next = i + delta;
+            if (next >= 0 && next < m_conversation.size())
+                openMessage(m_conversation[next].toMap().value("id").toString());
+            return;
+        }
     }
 }
 
@@ -347,11 +489,23 @@ void Backend::setAiDraft(const QString &draft) {
 // ------------------------------------------------------------------ actions
 
 void Backend::toggleStarCurrent() {
-    const QVariantMap t = currentThread();
-    if (t.isEmpty())
+    const QVariantMap row = selectedRow();
+    if (row.isEmpty())
         return;
+    // Starring stars the open message; unstarring clears every star of the
+    // conversation, so it leaves Starred.
+    QJsonObject p{{"starred", !row.value("isStarred").toBool()}};
+    if (row.value("isStarred").toBool()) {
+        QStringList starred;
+        for (const auto &v : m_conversation)
+            if (v.toMap().value("isStarred").toBool())
+                starred.append(v.toMap().value("id").toString());
+        p["ids"] = QJsonArray::fromStringList(starred);
+    } else {
+        p["id"] = m_openId;
+    }
     QString err;
-    call("set_starred", QJsonObject{{"id", t.value("id").toString()}, {"starred", !t.value("isStarred").toBool()}}, &err);
+    call("set_starred", p, &err);
     if (!err.isEmpty())
         setStatus(err);
     reloadThreads();
@@ -359,20 +513,24 @@ void Backend::toggleStarCurrent() {
 }
 
 void Backend::toggleReadCurrent() {
-    const QVariantMap t = currentThread();
-    if (t.isEmpty())
+    const QVariantMap row = selectedRow();
+    if (row.isEmpty())
         return;
-    call("set_read", QJsonObject{{"id", t.value("id").toString()}, {"read", t.value("isUnread").toBool()}});
+    if (row.value("isUnread").toBool()) {
+        markConversationRead();
+        return;
+    }
+    call("set_read", QJsonObject{{"id", m_openId}, {"read", false}});
     reloadThreads();
     reloadCounts();
 }
 
 void Backend::moveCurrent(const char *method, const QString &folder, const QString &status) {
-    const QString id = currentId();
-    if (id.isEmpty())
+    const QStringList ids = actionIds();
+    if (ids.isEmpty())
         return;
     QString err;
-    QJsonObject p{{"id", id}};
+    QJsonObject p{{"ids", QJsonArray::fromStringList(ids)}};
     if (!folder.isEmpty())
         p["folder"] = folder;
     call(method, p, &err);
@@ -388,7 +546,7 @@ void Backend::archiveCurrent() {
 }
 
 void Backend::deleteCurrent() {
-    const bool permanent = currentThread().value("folder").toString() == "trash";
+    const bool permanent = m_activeFolder == "trash";
     moveCurrent("delete", {}, permanent ? tr("Deleted permanently") : tr("Moved to Trash"));
 }
 
@@ -755,11 +913,13 @@ void Backend::onCoreEvent(const QString &eventJson) {
             *target = o.value("text").toString();
             m_aiBusy = false;
             if (m_aiTask == "summarize") {
-                for (int i = 0; i < m_threads.size(); ++i) {
-                    QVariantMap t = m_threads[i].toMap();
-                    if (t.value("id").toString() == m_aiMessageId) {
-                        t["summary"] = *target;
-                        m_threads[i] = t;
+                for (QVariantList *list : {&m_threads, &m_conversation}) {
+                    for (int i = 0; i < list->size(); ++i) {
+                        QVariantMap t = (*list)[i].toMap();
+                        if (t.value("id").toString() == m_aiMessageId) {
+                            t["summary"] = *target;
+                            (*list)[i] = t;
+                        }
                     }
                 }
             }
@@ -773,8 +933,8 @@ void Backend::onCoreEvent(const QString &eventJson) {
         emit isSendingChanged();
         setStatus(tr("Message sent"));
         emit sendFinished();
-        if (m_activeFolder == "sent")
-            reloadThreads();
+        // A reply joins its conversation in every folder.
+        reloadThreads();
     } else if (event == "send_error") {
         m_sending = false;
         emit isSendingChanged();

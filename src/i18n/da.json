@@ -58,6 +58,11 @@
   "Downloading the full message…": "Henter hele beskeden…",
   "Couldn't download the rest of this message: %1": "Resten af beskeden kunne ikke hentes: %1",
   "Try again": "Prøv igen",
+  "You": "Dig",
+  "1 more message": "1 besked mere",
+  "%1 more messages": "%1 beskeder mere",
+  "Next / previous conversation": "Næste / forrige samtale",
+  "Next / previous message in the conversation": "Næste / forrige besked i samtalen",
   "%n emails": {
     "one": "%n e-mail",
     "other": "%n e-mails"
