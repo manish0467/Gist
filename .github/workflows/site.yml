@@ -23,4 +23,7 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: site
+          # The action's default Wrangler (3.90) predates wrangler.jsonc and
+          # fails with "Missing entry-point". Keep in step with local deploys.
+          wranglerVersion: "4.171.0"
           command: deploy
