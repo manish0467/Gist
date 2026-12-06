@@ -18,7 +18,7 @@ optdepends=(
   'ollama: local, private AI summaries and drafts'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('b14ae38db3937d28b50da3ac069b568d17df8990c127db3fb8e5a6d0f7b6d177')
 
 _srcdir="Gist-$pkgver"
 
