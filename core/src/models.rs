@@ -85,6 +85,10 @@ pub struct Message {
     pub is_starred: bool,
     pub is_important: bool,
     pub summary: String,
+    /// Only the headers and the start of the message are stored (it was large
+    /// when synced); the rest is downloaded when the message is opened.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// Metadata of one MIME attachment. `idx` is its position in mail-parser's

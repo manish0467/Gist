@@ -117,6 +117,51 @@ pub fn attachment_bytes(raw: &[u8], idx: u32) -> Option<Vec<u8>> {
     })
 }
 
+/// The readable content of a raw message: what a partial message is missing.
+pub struct Content {
+    pub body: String,
+    pub body_html: String,
+    pub attachments: Vec<Attachment>,
+}
+
+fn content_of(parsed: &mail_parser::Message) -> Content {
+    // For HTML-only mail mail-parser derives this text from the HTML.
+    let body = parsed.body_text(0).map(|b| b.replace("\r\n", "\n")).unwrap_or_default();
+    let body_html = if parsed.html_part(0).is_some_and(|p| p.is_text_html()) {
+        parsed.body_html(0).map(|h| h.into_owned()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Content { body, body_html, attachments: attachments_of(parsed) }
+}
+
+pub fn parse_content(raw: &[u8]) -> Option<Content> {
+    MessageParser::default().parse(raw).map(|p| content_of(&p))
+}
+
+/// Parses the first bytes of a message that was too large to fetch whole.
+/// Headers are complete; the text is kept as a preview. HTML and the
+/// attachment list are left out because they are cut off.
+pub fn parse_preview(
+    prefix: &[u8],
+    account: &Account,
+    logical: &str,
+    uid: u32,
+    validity: u32,
+    internal_ts: i64,
+) -> Option<Parsed> {
+    let mut p = parse_message(prefix, account, logical, uid, validity, internal_ts)?;
+    let parsed = MessageParser::default().parse(prefix)?;
+    let mixed = parsed
+        .content_type()
+        .is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("multipart") && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("mixed")));
+    p.message.partial = true;
+    p.message.body_html = String::new();
+    p.message.has_attachments = mixed || p.message.has_attachments;
+    p.attachments.clear();
+    Some(p)
+}
+
 pub fn parse_message(
     raw: &[u8],
     account: &Account,
@@ -134,13 +179,7 @@ pub fn parse_message(
         .map(str::to_string)
         .unwrap_or_else(|| sender_email.split('@').next().unwrap_or("Unknown").to_string());
     let subject = parsed.subject().unwrap_or("(No subject)").to_string();
-    // For HTML-only mail mail-parser derives this text from the HTML.
-    let body = parsed.body_text(0).map(|b| b.replace("\r\n", "\n")).unwrap_or_default();
-    let body_html = if parsed.html_part(0).is_some_and(|p| p.is_text_html()) {
-        parsed.body_html(0).map(|h| h.into_owned()).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let Content { body, body_html, attachments } = content_of(&parsed);
     let date_ts = parsed.date().map(|d| d.to_timestamp()).filter(|t| *t > 0).unwrap_or(internal_ts);
     let date = chrono::DateTime::from_timestamp(date_ts, 0).map(|d| d.to_rfc3339()).unwrap_or_default();
 
@@ -159,7 +198,6 @@ pub fn parse_message(
         .and_then(|l| l.first().map(|r| bracket(r)))
         .unwrap_or_default();
 
-    let attachments = attachments_of(&parsed);
     Some(Parsed {
         message: Message {
             id: format!("{}:{}:{}:{}", account.id, logical, validity, uid),
@@ -184,6 +222,7 @@ pub fn parse_message(
             is_starred: false,
             is_important,
             summary: String::new(),
+            partial: false,
         },
         attachments,
     })
@@ -277,6 +316,26 @@ Hallo! ünïcödé text that goes on. Ünïcödé repeated many times to exceed 
         assert!(m.snippet.chars().count() <= 140);
         assert!(m.body_html.is_empty(), "plain mail has no HTML");
         assert!(p.attachments.is_empty() && !m.has_attachments);
+    }
+
+    #[test]
+    fn preview_of_a_cut_off_message_keeps_headers_and_text() {
+        let full = RICH.as_bytes();
+        let cut = &full[..full.windows(22).position(|w| w == b"Thanks for your order.").unwrap() + 40];
+        let p = parse_preview(cut, &account(), "inbox", 7, 1, 0).unwrap();
+        let m = &p.message;
+        assert!(m.partial);
+        assert_eq!(m.subject, "Your receipt");
+        assert_eq!(m.sender_email, "news@shop.example");
+        assert!(m.snippet.contains("Thanks for your order"), "{}", m.snippet);
+        assert!(m.body_html.is_empty(), "cut-off HTML is not kept");
+        assert!(p.attachments.is_empty(), "the attachment list is unknown until the rest arrives");
+        assert!(m.has_attachments, "multipart/mixed is a good sign of attachments");
+
+        // The full source fills in what the preview left out.
+        let c = parse_content(full).unwrap();
+        assert!(c.body_html.contains("your order"));
+        assert!(c.attachments.iter().any(|a| a.filename == "receipt.pdf"));
     }
 
     #[test]

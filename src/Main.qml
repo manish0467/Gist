@@ -52,6 +52,9 @@ ApplicationWindow {
     readonly property bool modalOpen: composeDialog.visible || accountDialog.visible || settingsDialog.visible || helpDialog.visible
     readonly property bool keysEnabled: !typing && !modalOpen
     readonly property bool hasThread: backend.currentThread.id !== undefined
+    // A message synced as a preview: replies and forwards wait for the full text.
+    readonly property bool partial: hasThread && backend.currentThread.partial === true
+    readonly property bool complete: hasThread && !partial
     readonly property bool inArchiveOrTrash: backend.activeFolder === "archive" || backend.activeFolder === "trash"
     property bool showPlain: false
 
@@ -122,11 +125,11 @@ ApplicationWindow {
     Shortcut { sequence: "U"; enabled: win.keysEnabled; onActivated: backend.toggleReadCurrent() }
     Shortcut { sequence: "I"; enabled: win.keysEnabled; onActivated: backend.moveCurrentToInbox() }
     Shortcut { sequence: "C"; enabled: win.keysEnabled; onActivated: composeDialog.openNew() }
-    Shortcut { sequence: "R"; enabled: win.keysEnabled && win.hasThread; onActivated: composeDialog.openReply(false, "") }
-    Shortcut { sequence: "A"; enabled: win.keysEnabled && win.hasThread; onActivated: composeDialog.openReply(true, "") }
-    Shortcut { sequence: "F"; enabled: win.keysEnabled && win.hasThread; onActivated: composeDialog.openForward() }
+    Shortcut { sequence: "R"; enabled: win.keysEnabled && win.complete; onActivated: composeDialog.openReply(false, "") }
+    Shortcut { sequence: "A"; enabled: win.keysEnabled && win.complete; onActivated: composeDialog.openReply(true, "") }
+    Shortcut { sequence: "F"; enabled: win.keysEnabled && win.complete; onActivated: composeDialog.openForward() }
     Shortcut { sequence: "V"; enabled: win.keysEnabled && win.hasThread; onActivated: win.showPlain = !win.showPlain }
-    Shortcut { sequence: "D"; enabled: win.keysEnabled && win.hasThread; onActivated: backend.generateReply("normal") }
+    Shortcut { sequence: "D"; enabled: win.keysEnabled && win.complete; onActivated: backend.generateReply("normal") }
     Shortcut { sequence: "/"; enabled: win.keysEnabled; onActivated: searchInput.forceActiveFocus() }
     Shortcut { sequence: "G,I"; enabled: win.keysEnabled; onActivated: backend.selectFolder("inbox") }
     Shortcut { sequence: "G,S"; enabled: win.keysEnabled; onActivated: backend.selectFolder("starred") }
@@ -864,9 +867,9 @@ ApplicationWindow {
                                 Layout.topMargin: 4
                                 spacing: 2
                                 Text { text: qsTr("Draft a reply"); font.pixelSize: 12; color: win.faint; rightPadding: 6 }
-                                Link { text: qsTr("Casual"); enabled: !backend.isAiBusy; onClicked: backend.generateReply("casual") }
-                                Link { text: qsTr("Brief"); enabled: !backend.isAiBusy; onClicked: backend.generateReply("brief") }
-                                Link { text: qsTr("Formal"); enabled: !backend.isAiBusy; onClicked: backend.generateReply("normal") }
+                                Link { text: qsTr("Casual"); enabled: !backend.isAiBusy && win.complete; onClicked: backend.generateReply("casual") }
+                                Link { text: qsTr("Brief"); enabled: !backend.isAiBusy && win.complete; onClicked: backend.generateReply("brief") }
+                                Link { text: qsTr("Formal"); enabled: !backend.isAiBusy && win.complete; onClicked: backend.generateReply("normal") }
                             }
 
                             Area {
@@ -903,6 +906,32 @@ ApplicationWindow {
                     }
 
                     Rule { Layout.topMargin: 26 }
+
+                    // A message synced as a preview: the rest is on its way.
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 14
+                        spacing: 4
+                        visible: win.partial
+                        readonly property string error: backend.currentThread.loadError || ""
+                        Text {
+                            id: loadNotice
+                            Layout.fillWidth: true
+                            text: parent.error.length > 0 ? qsTr("Couldn't download the rest of this message: %1").arg(parent.error)
+                                                          : qsTr("Downloading the full message…")
+                            color: parent.error.length > 0 ? win.danger : win.dim
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                            SequentialAnimation on opacity {
+                                running: win.partial && (backend.currentThread.loadError || "").length === 0
+                                loops: Animation.Infinite
+                                onRunningChanged: if (!running) loadNotice.opacity = 1
+                                NumberAnimation { from: 1; to: 0.4; duration: 700 }
+                                NumberAnimation { from: 0.4; to: 1; duration: 700 }
+                            }
+                        }
+                        Link { visible: parent.error.length > 0; text: qsTr("Try again"); tint: theme.accent; onClicked: backend.retryLoad() }
+                    }
 
                     // Remote content notice
                     RowLayout {
@@ -1039,9 +1068,9 @@ ApplicationWindow {
                 Repeater {
                     model: [
                         { "key": "Space", "label": qsTr("Gist"), "needsThread": true },
-                        { "key": "R", "label": qsTr("Reply"), "needsThread": true },
-                        { "key": "A", "label": qsTr("Reply all"), "needsThread": true },
-                        { "key": "F", "label": qsTr("Forward"), "needsThread": true },
+                        { "key": "R", "label": qsTr("Reply"), "needsThread": true, "needsFull": true },
+                        { "key": "A", "label": qsTr("Reply all"), "needsThread": true, "needsFull": true },
+                        { "key": "F", "label": qsTr("Forward"), "needsThread": true, "needsFull": true },
                         win.inArchiveOrTrash ? { "key": "I", "label": qsTr("To Inbox"), "needsThread": true }
                                              : { "key": "E", "label": qsTr("Archive"), "needsThread": true },
                         { "key": "#", "label": backend.activeFolder === "trash" ? qsTr("Delete forever") : qsTr("Delete"), "needsThread": true },
@@ -1051,7 +1080,7 @@ ApplicationWindow {
                     delegate: T.AbstractButton {
                         id: hint
                         required property var modelData
-                        enabled: !modelData.needsThread || win.hasThread
+                        enabled: modelData.needsFull ? win.complete : !modelData.needsThread || win.hasThread
                         opacity: enabled ? 1 : 0.4
                         implicitHeight: 26
                         implicitWidth: hintRow.implicitWidth + 14

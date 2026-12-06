@@ -2,7 +2,7 @@
 //! and IDLE.
 
 use crate::models::{Account, Message, LOGICAL_FOLDERS};
-use crate::parse::parse_message;
+use crate::parse::{parse_message, parse_preview};
 use crate::oauth::{Credential, XOAuth2};
 use crate::storage::{FolderState, PendingOp, Storage};
 use native_tls::{TlsConnector, TlsStream};
@@ -17,6 +17,10 @@ const INITIAL_WINDOW: usize = 300;
 /// Upper bound for one incremental pass (the rest arrives on the next pass).
 const INCREMENTAL_LIMIT: usize = 1000;
 const FETCH_CHUNK: usize = 40;
+/// Sync downloads at most this much of each message. Most mail fits and is
+/// stored whole; larger messages (attachments, heavy HTML) get their headers
+/// and a text preview, and the rest is downloaded when they are opened.
+const PREVIEW_BYTES: usize = 32 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub fn connect(account: &Account, cred: &Credential) -> Result<Session, String> {
@@ -152,6 +156,9 @@ pub fn sync_folder(
     logical: &str,
     remote: &str,
     gmail: bool,
+    // Called after each fetched chunk with (messages fetched, messages to fetch),
+    // so the UI can show mail while a long first sync is still running.
+    progress: &mut dyn FnMut(usize, usize),
 ) -> Result<FolderSyncResult, String> {
     let mbox = session
         .select(remote)
@@ -192,19 +199,25 @@ pub fn sync_folder(
     fresh.truncate(if incremental { INCREMENTAL_LIMIT } else { INITIAL_WINDOW });
 
     let mut new_messages = Vec::new();
+    let mut fetched = 0;
     for chunk in fresh.chunks(FETCH_CHUNK) {
         let set = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
         // BODY.PEEK keeps the server from marking everything as read.
         let fetches = session
-            .uid_fetch(&set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .uid_fetch(&set, format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.{}>)", PREVIEW_BYTES))
             .map_err(|e| format!("Fetch failed in {}: {}", remote, e))?;
         for f in fetches.iter() {
             let (Some(uid), Some(raw)) = (f.uid, f.body()) else { continue };
             let (seen, flagged) = flag_bits(f.flags());
             let internal_ts = f.internal_date().map(|d| d.timestamp()).unwrap_or(0);
-            let Some(parsed) = parse_message(raw, account, logical, uid, validity, internal_ts) else {
-                continue;
+            // Without a size from the server, assume what arrived is everything.
+            let whole = f.size.map_or(true, |size| raw.len() >= size as usize);
+            let parsed = if whole {
+                parse_message(raw, account, logical, uid, validity, internal_ts)
+            } else {
+                parse_preview(raw, account, logical, uid, validity, internal_ts)
             };
+            let Some(parsed) = parsed else { continue };
             let mut msg = parsed.message;
             msg.is_unread = !seen;
             msg.is_starred = flagged;
@@ -212,12 +225,14 @@ pub fn sync_folder(
                 || flagged
                 || storage.is_known_correspondent(&account.id, &msg.sender_email).unwrap_or(false);
             if storage
-                .upsert_synced(&msg, &parsed.attachments, Some(raw))
+                .upsert_synced(&msg, &parsed.attachments, whole.then_some(raw))
                 .map_err(|e| e.to_string())?
             {
                 new_messages.push(msg);
             }
         }
+        fetched += chunk.len();
+        progress(fetched, fresh.len());
     }
 
     state.remote_name = remote.to_string();
@@ -367,4 +382,21 @@ mod tests {
         assert!(!m.contains_key("archive"));
     }
 
+}
+
+#[cfg(test)]
+mod partial_fetch_tests {
+    use imap_proto::types::{AttributeValue, Response};
+
+    #[test]
+    fn partial_fetch_replies_parse_as_body_and_size() {
+        // What a server sends for UID FETCH ... RFC822.SIZE BODY.PEEK[]<0.32768>.
+        let reply = b"* 3 FETCH (UID 42 RFC822.SIZE 90210 BODY[]<0> {11}\r\nFrom: a@b\r\n)\r\n";
+        let (_, resp) = imap_proto::parse_response(reply).unwrap();
+        let Response::Fetch(_, attrs) = resp else { panic!("not a FETCH reply") };
+        assert!(attrs.iter().any(|a| matches!(a, AttributeValue::Rfc822Size(90210))));
+        // imap::types::Fetch::body() accepts exactly this shape: no section, any offset.
+        assert!(attrs.iter().any(|a| matches!(a,
+            AttributeValue::BodySection { section: None, index: Some(0), data: Some(d) } if *d == b"From: a@b\r\n")));
+    }
 }

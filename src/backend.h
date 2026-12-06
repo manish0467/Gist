@@ -79,6 +79,8 @@ public:
 
     // Reading
     Q_INVOKABLE void loadRemoteImages();
+    // Asks again for the rest of a partial message after a failed download.
+    Q_INVOKABLE void retryLoad();
     Q_INVOKABLE void trustSenderImages();
     Q_INVOKABLE void openAttachment(int index);
     Q_INVOKABLE void saveAttachment(int index, const QUrl &destination);

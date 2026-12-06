@@ -54,6 +54,10 @@
   "Remove": "Fjern",
   "To %1": "Til %1",
   "Cc %1": "Cc %1",
+  "Syncing %1: %2 of %3": "Synkroniserer %1: %2 af %3",
+  "Downloading the full message…": "Henter hele beskeden…",
+  "Couldn't download the rest of this message: %1": "Resten af beskeden kunne ikke hentes: %1",
+  "Try again": "Prøv igen",
   "%n emails": {
     "one": "%n e-mail",
     "other": "%n e-mails"

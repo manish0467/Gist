@@ -243,10 +243,16 @@ void Backend::loadDetail(bool allowRemote) {
                 {"remoteAllowed", d.value("remote_allowed").toBool()},
                 {"senderTrusted", d.value("sender_trusted").toBool()},
                 {"attachments", atts},
+                {"partial", d.value("partial").toBool()},
+                {"loadError", QString()},
             };
         }
     }
     emit currentThreadChanged();
+}
+
+void Backend::retryLoad() {
+    loadDetail(m_detail.value("remoteAllowed").toBool());
 }
 
 QString Backend::currentId() const {
@@ -708,6 +714,30 @@ void Backend::onCoreEvent(const QString &eventJson) {
                         : tr("Up to date"));
         reloadThreads();
         reloadCounts();
+    } else if (event == "sync_progress") {
+        // Show mail as it arrives instead of after the whole account has synced.
+        const QString folder = o.value("folder").toString();
+        static const QHash<QString, const char *> names{
+            {"inbox", QT_TR_NOOP("Inbox")}, {"starred", QT_TR_NOOP("Starred")}, {"sent", QT_TR_NOOP("Sent")},
+            {"archive", QT_TR_NOOP("Archive")}, {"trash", QT_TR_NOOP("Trash")}};
+        setStatus(tr("Syncing %1: %2 of %3")
+                      .arg(tr(names.value(folder, "Inbox")))
+                      .arg(o.value("done").toInt())
+                      .arg(o.value("total").toInt()));
+        if (folder == m_activeFolder || m_activeFolder == "starred")
+            reloadThreads();
+        reloadCounts();
+    } else if (event == "message_loaded") {
+        // The rest of a message synced as a preview has arrived.
+        const QString id = o.value("id").toString();
+        if (id == currentId())
+            loadDetail(m_detail.value("remoteAllowed").toBool());
+        reloadThreads();
+    } else if (event == "message_load_error") {
+        if (o.value("id").toString() == currentId()) {
+            m_detail.insert("loadError", o.value("error").toString());
+            emit currentThreadChanged();
+        }
     } else if (event == "sync_error") {
         m_syncingAccounts.remove(accountId);
         emit isSyncingChanged();

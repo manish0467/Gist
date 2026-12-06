@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// Raw sources above this size are not kept; attachments of such messages are
 /// fetched from the server when opened.
@@ -11,12 +11,12 @@ pub const MAX_STORED_RAW: usize = 25 * 1024 * 1024;
 
 const MESSAGE_COLUMNS: &str = "id, account_id, remote_uid, message_id, in_reply_to, refs, sender_name, \
      sender_email, to_addrs, cc_addrs, subject, snippet, body, date, date_ts, folder, is_unread, \
-     is_starred, is_important, summary, body_html, has_attachments";
+     is_starred, is_important, summary, body_html, has_attachments, partial";
 
 /// Same shape as MESSAGE_COLUMNS without the (large) bodies, for list views.
 const LIST_COLUMNS: &str = "id, account_id, remote_uid, message_id, in_reply_to, refs, sender_name, \
      sender_email, to_addrs, cc_addrs, subject, snippet, '', date, date_ts, folder, is_unread, \
-     is_starred, is_important, summary, '', has_attachments";
+     is_starred, is_important, summary, '', has_attachments, partial";
 
 /// A queued change that still has to be pushed to the IMAP server.
 #[derive(Debug, Clone)]
@@ -138,7 +138,8 @@ impl Storage {
                 is_important INTEGER NOT NULL DEFAULT 0,
                 summary TEXT NOT NULL DEFAULT '',
                 body_html TEXT NOT NULL DEFAULT '',
-                has_attachments INTEGER NOT NULL DEFAULT 0
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                partial INTEGER NOT NULL DEFAULT 0
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_remote
                 ON messages(account_id, folder, remote_uid) WHERE remote_uid > 0;
@@ -200,6 +201,16 @@ impl Storage {
                  SELECT id, name, email, imap_host, imap_port, '', 465, username, 'password', '' FROM accounts_v1;
                  DROP TABLE accounts_v1;",
             )?;
+        }
+
+        // v4: messages synced headers-first can be stored partially. Existing
+        // rows were fetched whole, so the default (0) is right for them.
+        let has_partial: bool = conn
+            .query_row("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'partial'", [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !has_partial {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN partial INTEGER NOT NULL DEFAULT 0;")?;
         }
 
         conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))?;
@@ -319,7 +330,7 @@ impl Storage {
         conn.execute(
             &format!(
                 "INSERT OR REPLACE INTO messages ({}) VALUES
-                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                 MESSAGE_COLUMNS
             ),
             params![
@@ -345,6 +356,7 @@ impl Storage {
                 msg.summary,
                 msg.body_html,
                 msg.has_attachments,
+                msg.partial,
             ],
         )?;
         conn.execute("DELETE FROM attachments WHERE message_id = ?1", [&msg.id])?;
@@ -380,6 +392,25 @@ impl Storage {
             })
         })?;
         rows.collect()
+    }
+
+    /// Fills in a partial message once its full source has been downloaded.
+    /// Flags, folder and summary are left as they are.
+    pub fn complete_message(&self, id: &str, content: &crate::parse::Content) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET body = ?2, body_html = ?3, has_attachments = ?4, partial = 0 WHERE id = ?1",
+            params![id, content.body, content.body_html, content.attachments.iter().any(|a| !a.inline)],
+        )?;
+        conn.execute("DELETE FROM attachments WHERE message_id = ?1", [id])?;
+        for a in &content.attachments {
+            conn.execute(
+                "INSERT INTO attachments (message_id, idx, filename, mime, size, content_id, inline)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, a.idx, a.filename, a.mime, a.size as i64, a.content_id, a.inline],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn raw(&self, message_id: &str) -> Result<Option<Vec<u8>>> {
@@ -576,6 +607,7 @@ impl Storage {
             summary: row.get(19)?,
             body_html: row.get(20)?,
             has_attachments: row.get(21)?,
+            partial: row.get(22)?,
         })
     }
 
@@ -742,6 +774,44 @@ mod tests {
 
         let keep: HashSet<u32> = [2].into_iter().collect();
         assert_eq!(s.prune_missing("a", "inbox", &keep).unwrap(), 1);
+        assert_eq!(s.get_messages("inbox", "", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn partial_message_is_completed_in_place() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        let mut m = msg("a", "inbox", 1, "<p@x>", 10);
+        m.partial = true;
+        m.body = "Start of a long mess".into();
+        m.is_starred = true;
+        s.upsert_synced(&m, &[], None).unwrap();
+        assert!(s.get_message(&m.id).unwrap().unwrap().partial);
+
+        let content = crate::parse::parse_content(crate::parse::tests::RICH.as_bytes()).unwrap();
+        s.complete_message(&m.id, &content).unwrap();
+        let done = s.get_message(&m.id).unwrap().unwrap();
+        assert!(!done.partial);
+        assert!(done.body.contains("Thanks for your order"));
+        assert!(done.has_attachments);
+        assert!(done.is_starred, "flags are kept");
+        assert_eq!(s.attachments(&m.id).unwrap().len(), content.attachments.len());
+    }
+
+    #[test]
+    fn migrates_v3_database_to_partial_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3.db");
+        {
+            let s = Storage::new(path.to_str().unwrap()).unwrap();
+            s.save_account(&account("a")).unwrap();
+            s.upsert_synced(&msg("a", "inbox", 1, "<old@x>", 10), &[], None).unwrap();
+            let c = s.conn.lock().unwrap();
+            c.execute_batch("ALTER TABLE messages DROP COLUMN partial; PRAGMA user_version = 3;").unwrap();
+        }
+        let s = Storage::new(path.to_str().unwrap()).unwrap();
+        let old = s.get_message("a:inbox:1").unwrap().unwrap();
+        assert!(!old.partial, "mail synced before v4 was fetched whole");
         assert_eq!(s.get_messages("inbox", "", 10).unwrap().len(), 1);
     }
 

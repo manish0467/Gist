@@ -11,7 +11,7 @@ use crate::secrets;
 use crate::smtp::{self, OutAttachment, Outgoing};
 use crate::storage::Storage;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,8 @@ pub struct Engine {
     data_dir: PathBuf,
     emit: Mutex<Option<Emit>>,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
+    /// Partial messages whose full source is being downloaded right now.
+    loading: Mutex<HashSet<String>>,
     shutdown: AtomicBool,
 }
 
@@ -62,6 +64,7 @@ impl Engine {
             data_dir,
             emit: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
+            loading: Mutex::new(HashSet::new()),
             shutdown: AtomicBool::new(false),
         }))
     }
@@ -125,7 +128,15 @@ impl Engine {
                     .map_err(|e| e.to_string())?;
                 Ok(serde_json::to_value(list).unwrap())
             }
-            "get_message" => self.message_detail(&s(p, "id"), p.get("allow_remote").and_then(Value::as_bool).unwrap_or(false)),
+            "get_message" => {
+                let id = s(p, "id");
+                let detail = self.message_detail(&id, p.get("allow_remote").and_then(Value::as_bool).unwrap_or(false))?;
+                // Shown at once with its preview; the rest arrives as "message_loaded".
+                if detail["partial"].as_bool() == Some(true) {
+                    self.load_full_in_background(&id);
+                }
+                Ok(detail)
+            }
             "trust_sender_images" => {
                 let email = s(p, "email").to_lowercase();
                 if !email.contains('@') {
@@ -451,7 +462,11 @@ impl Engine {
         let mut announce = Vec::new();
         for logical in imapc::all_logical() {
             let Some(remote) = folders.get(*logical).cloned() else { continue };
-            let res = imapc::sync_folder(&mut session, &self.storage, account, logical, &remote, caps.gmail)?;
+            let mut progress = |done: usize, total: usize| {
+                self.emit(json!({"event": "sync_progress", "account_id": account.id, "folder": logical,
+                                 "done": done, "total": total}));
+            };
+            let res = imapc::sync_folder(&mut session, &self.storage, account, logical, &remote, caps.gmail, &mut progress)?;
             added += res.new_messages.len();
             if *logical == "inbox" && res.incremental {
                 announce.extend(res.new_messages.into_iter().filter(|m| m.is_unread));
@@ -618,6 +633,34 @@ impl Engine {
         Ok(raw)
     }
 
+    /// The message with its full content, downloading the rest first if it was
+    /// synced as a preview. Blocks on the network for partial messages.
+    fn ensure_full(&self, msg: Message) -> Result<Message, String> {
+        if !msg.partial {
+            return Ok(msg);
+        }
+        let raw = self.ensure_raw(&msg)?;
+        let content = parse::parse_content(&raw).ok_or("This message could not be read.")?;
+        self.storage.complete_message(&msg.id, &content).map_err(|e| e.to_string())?;
+        self.message(&msg.id)
+    }
+
+    fn load_full_in_background(self: &Arc<Self>, id: &str) {
+        if !self.loading.lock().unwrap().insert(id.to_string()) {
+            return; // already on its way
+        }
+        let me = Arc::clone(self);
+        let id = id.to_string();
+        thread::spawn(move || {
+            let result = me.message(&id).and_then(|m| me.ensure_full(m));
+            me.loading.lock().unwrap().remove(&id);
+            match result {
+                Ok(_) => me.emit(json!({"event": "message_loaded", "id": id})),
+                Err(e) => me.emit(json!({"event": "message_load_error", "id": id, "error": e})),
+            }
+        });
+    }
+
     /// Writes inline images to the cache and maps their Content-IDs to file URLs.
     /// Works only from the local store: opening a message never blocks on the network.
     fn inline_images(&self, msg: &Message) -> HashMap<String, String> {
@@ -669,6 +712,7 @@ impl Engine {
             "remote_allowed": allow,
             "sender_trusted": trusted,
             "attachments": attachments,
+            "partial": msg.partial,
         }))
     }
 
@@ -766,7 +810,8 @@ impl Engine {
         let task_name = s(p, "task");
         let message_id = s(p, "message_id");
         let result = (|| -> Result<String, String> {
-            let msg = self.message(&message_id)?;
+            // The AI reads the whole email, not the preview kept by sync.
+            let msg = self.ensure_full(self.message(&message_id)?)?;
             let cfg = ai::load_config(&self.storage);
             let signature = Some(self.storage.get_setting("signature.name").ok().flatten().unwrap_or_default())
                 .filter(|n| !n.trim().is_empty())
@@ -877,6 +922,41 @@ mod tests {
         e.storage.move_local("m1", "trash").unwrap();
         e.call("delete", &json!({"id": "m1"})).unwrap();
         assert!(e.storage.get_message("m1").unwrap().is_none());
+    }
+
+    #[test]
+    fn opening_a_partial_message_loads_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("GIST_SECRET_BACKEND", "memory");
+        let e = Engine::open(dir.path().join("gist.db").to_str().unwrap()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&events);
+        e.set_emitter(Some(Arc::new(move |v| sink.lock().unwrap().push(v))));
+        let acc = crate::parse::tests::account();
+        e.storage.save_account(&acc).unwrap();
+
+        let full = crate::parse::tests::RICH.as_bytes();
+        let p = parse::parse_preview(&full[..600], &acc, "inbox", 1, 1, 0).unwrap();
+        e.storage.upsert_synced(&p.message, &p.attachments, None).unwrap();
+        // Stands in for the server: ensure_raw finds the full source locally.
+        e.storage.set_raw(&p.message.id, full).unwrap();
+
+        let d = e.call("get_message", &json!({"id": p.message.id})).unwrap();
+        assert_eq!(d["partial"], true);
+        assert_eq!(d["html"], "");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while e.storage.get_message(&p.message.id).unwrap().unwrap().partial {
+            assert!(std::time::Instant::now() < deadline, "full message never arrived");
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(events.lock().unwrap().iter().any(|v| v["event"] == "message_loaded" && v["id"] == p.message.id.as_str()));
+
+        let d = e.call("get_message", &json!({"id": p.message.id})).unwrap();
+        assert_eq!(d["partial"], false);
+        assert!(d["html"].as_str().unwrap().contains("your order"));
+        assert_eq!(d["attachments"][0]["filename"], "receipt.pdf");
     }
 
     #[test]
