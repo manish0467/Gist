@@ -1,11 +1,11 @@
 # Maintainer: Manish <manish0467 at users dot noreply dot github dot com>
 pkgname=gist-mail
-pkgver=0.2.1
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Native fast AI-augmented email client for Omarchy and Arch Linux'
 arch=('x86_64' 'aarch64')
 url='https://github.com/manish0467/Gist'
-license=('MIT')
+license=('MIT' 'OFL-1.1')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'openssl' 'dbus' 'gcc-libs' 'glibc')
 makedepends=('rust' 'cargo')
 # The Rust core bundles C code (SQLite) in a static library; GCC LTO objects
@@ -18,7 +18,7 @@ optdepends=(
   'ollama: local, private AI summaries and drafts'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('0295f23558bb7f07b77d1182f45fecbee274b80f3fb6e97f7cefdc1184885ba8')
+sha256sums=('SKIP')
 
 _srcdir="Gist-$pkgver"
 
@@ -62,5 +62,7 @@ package() {
   install -Dm644 pkgbuild/gist-mail.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/gist-mail.svg"
   install -Dm644 pkgbuild/gist-mail.desktop "$pkgdir/usr/share/applications/gist-mail.desktop"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  # IBM Plex, bundled into the binary
+  install -Dm644 src/fonts/OFL.txt "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

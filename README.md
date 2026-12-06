@@ -60,9 +60,10 @@ Requirements: `rust`, `qt6-base`, `qt6-declarative`, `qt6-wayland`, `openssl`,
 
 ## Adding an account
 
-Press ⚙ → Accounts → Add account and pick a provider. Server settings are
-filled in for Gmail, Outlook/Microsoft 365, Fastmail, iCloud and Yahoo.
-Choose "Other" for anything else.
+Open Settings (the sliders button next to "Gist", or Ctrl+,) → Accounts →
+Add account and pick a provider. Server settings are filled in for Gmail,
+Outlook/Microsoft 365, Fastmail, iCloud and Yahoo. Choose "Other" for anything
+else.
 
 With two-factor sign-in on, most providers need an **app password** for
 IMAP/SMTP. Create one in your provider's security settings and paste it as the
@@ -131,17 +132,18 @@ another directory.
 ## Roadmap
 
 - **Publish to the AUR** as `gist-mail`. `pkgbuild/PKGBUILD` and `.SRCINFO`
-  are ready and build cleanly from the v0.2.1 tarball; waiting on AUR account
+  are ready and build from the v0.3.0 tarball; waiting on AUR account
   registration, which is temporarily closed. Once an account with an SSH key
   exists: clone `ssh://aur@aur.archlinux.org/gist-mail.git`, copy both files
   in, commit and push. For later releases: `bin/bump-version X.Y.Z`, tag, then
   `updpkgsums` and regenerate `.SRCINFO`.
-- **Test against live servers**: IMAP sync and IDLE, SMTP, and OAuth for
-  Gmail and Microsoft 365 are covered by unit tests only so far.
+- **Test against live servers**: Gmail sign-in and sync work on a real
+  account. IDLE, SMTP sending and Microsoft 365 sign-in are covered by unit
+  tests only so far.
 - **Remote images**: confirm the rich text view loads them once allowed;
   if not, download them in the background like inline images.
 - **Conversations**: group the message list into threads.
-- **Translations**: Danish strings for the features added in 0.2.
+- **Translations**: Danish strings for the account and settings dialogs.
 - **`mailto:` handler**: register Gist as the system mail app.
 
 ## License

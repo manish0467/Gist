@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 — 2026-12-06
+
+### Fixed
+- Google and Microsoft sign-in failed after the browser step with "no TLS
+  backend is configured", and AI requests to Claude, OpenAI and Gemini failed
+  the same way: HTTPS requests had no TLS set up. Ollama was not affected.
+- The composer could keep the previous message's fields: its reset function
+  clashed with the dialog's own reset signal.
+
+### Changed
+- New interface. Colours come from the whole Omarchy theme (background,
+  text, selection, light or dark), not just the accent, and follow theme
+  changes live. IBM Plex Sans and Plex Mono are bundled.
+- The gist appears above the email instead of in a side panel, with reply
+  drafts and questions underneath.
+- A status line replaces the reading toolbar: sync state on the left, the
+  keys for the open message on the right (each can be clicked).
+- First sync is much lighter: each message is fetched up to 32 KB. Larger
+  messages get their headers and a preview, and the rest is downloaded when
+  they are opened. Mail shows up while the sync is still running, with
+  progress in the status line.
+- Database schema upgraded to v4. Mail already downloaded stays as it is.
+
 ## 0.2.1 — 2026-12-06
 
 ### Changed
