@@ -1,7 +1,12 @@
 #pragma once
 
-#include <stdbool.h>
-#include <stdint.h>
+/* C interface to the Gist Rust core (core/src/lib.rs).
+ *
+ * Commands are a method name plus JSON parameters; the reply is JSON:
+ *   {"ok":true,"result":...} or {"ok":false,"error":"..."}
+ * Background work (sync, IDLE, send, AI, OAuth) reports through the event
+ * callback, which is invoked from worker threads with a JSON object that
+ * always has an "event" field. */
 
 #ifdef __cplusplus
 extern "C" {
@@ -14,19 +19,8 @@ GistEngine *gist_core_new(const char *db_path);
 void gist_core_free(GistEngine *engine);
 void gist_core_set_callback(GistEngine *engine, EventCallback callback);
 
-bool gist_core_add_account(
-    GistEngine *engine,
-    const char *id,
-    const char *name,
-    const char *email,
-    const char *imap_host,
-    uint16_t imap_port,
-    const char *username,
-    const char *password
-);
-
-bool gist_core_sync_account(GistEngine *engine, const char *account_id);
-char *gist_core_get_messages_json(GistEngine *engine, const char *folder);
+/* Returns a string to release with gist_core_free_string. */
+char *gist_core_call(GistEngine *engine, const char *method, const char *params_json);
 void gist_core_free_string(char *s);
 
 #ifdef __cplusplus

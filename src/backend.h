@@ -1,7 +1,10 @@
 #pragma once
 
 #include <QDateTime>
-#include <QList>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QHash>
+#include <QSet>
 #include <QObject>
 #include <QString>
 #include <QVariantList>
@@ -9,57 +12,58 @@
 
 #include "gist_core.h"
 
-struct EmailItem {
-    QString id;
-    QString senderName;
-    QString senderEmail;
-    QString subject;
-    QString snippet;
-    QString body;
-    QString date;
-    QString folder; // "inbox", "starred", "sent", "archive", "trash"
-    bool isUnread = true;
-    bool isStarred = false;
-    QString summary;
-};
-
+// Bridges the Rust core (gist_core.h) to QML. All mail state lives in the
+// core's SQLite store; this class keeps the current view of it.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString activeFolder READ activeFolder NOTIFY activeFolderChanged)
-    Q_PROPERTY(int unreadCount READ unreadCount NOTIFY threadsChanged)
-    Q_PROPERTY(int starredCount READ starredCount NOTIFY threadsChanged)
+    Q_PROPERTY(int unreadCount READ unreadCount NOTIFY countsChanged)
+    Q_PROPERTY(int starredCount READ starredCount NOTIFY countsChanged)
     Q_PROPERTY(QVariantList accounts READ accounts NOTIFY accountsChanged)
+    Q_PROPERTY(bool hasAccounts READ hasAccounts NOTIFY accountsChanged)
     Q_PROPERTY(QVariantList threads READ threads NOTIFY threadsChanged)
     Q_PROPERTY(int selectedThreadIndex READ selectedThreadIndex NOTIFY selectedThreadIndexChanged)
     Q_PROPERTY(QVariantMap currentThread READ currentThread NOTIFY currentThreadChanged)
     Q_PROPERTY(QString searchQuery READ searchQuery WRITE setSearchQuery NOTIFY searchQueryChanged)
-    Q_PROPERTY(bool isAiBusy READ isAiBusy NOTIFY isAiBusyChanged)
-    Q_PROPERTY(QString aiSummary READ aiSummary NOTIFY aiSummaryChanged)
-    Q_PROPERTY(QString aiDraft READ aiDraft NOTIFY aiDraftChanged)
+    Q_PROPERTY(bool isAiBusy READ isAiBusy NOTIFY aiChanged)
+    Q_PROPERTY(QString aiSummary READ aiSummary NOTIFY aiChanged)
+    Q_PROPERTY(QString aiDraft READ aiDraft WRITE setAiDraft NOTIFY aiChanged)
+    Q_PROPERTY(QString aiAnswer READ aiAnswer NOTIFY aiChanged)
+    Q_PROPERTY(QString aiError READ aiError NOTIFY aiChanged)
     Q_PROPERTY(bool aiDrawerOpen READ aiDrawerOpen WRITE setAiDrawerOpen NOTIFY aiDrawerOpenChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusMessageChanged)
     Q_PROPERTY(bool isSyncing READ isSyncing NOTIFY isSyncingChanged)
+    Q_PROPERTY(bool isSending READ isSending NOTIFY isSendingChanged)
 
 public:
-    explicit Backend(QObject *parent = nullptr);
+    // dataDir defaults to $GIST_DATA_DIR or the XDG data location.
+    explicit Backend(const QString &dataDir = {}, QObject *parent = nullptr);
     ~Backend() override;
 
     QString activeFolder() const { return m_activeFolder; }
-    int unreadCount() const;
-    int starredCount() const;
+    int unreadCount() const { return m_unread; }
+    int starredCount() const { return m_starred; }
     QVariantList accounts() const { return m_accounts; }
-    QVariantList threads() const;
+    bool hasAccounts() const { return !m_accounts.isEmpty(); }
+    QVariantList threads() const { return m_threads; }
     int selectedThreadIndex() const { return m_selectedThreadIndex; }
     QVariantMap currentThread() const;
     QString searchQuery() const { return m_searchQuery; }
     void setSearchQuery(const QString &query);
-    bool isAiBusy() const { return m_isAiBusy; }
+    bool isAiBusy() const { return m_aiBusy; }
     QString aiSummary() const { return m_aiSummary; }
     QString aiDraft() const { return m_aiDraft; }
+    void setAiDraft(const QString &draft);
+    QString aiAnswer() const { return m_aiAnswer; }
+    QString aiError() const { return m_aiError; }
     bool aiDrawerOpen() const { return m_aiDrawerOpen; }
     void setAiDrawerOpen(bool open);
     QString statusMessage() const { return m_statusMessage; }
-    bool isSyncing() const { return m_isSyncing; }
+    bool isSyncing() const { return !m_syncingAccounts.isEmpty(); }
+    bool isSending() const { return m_sending; }
+
+    // Starts background sync and IDLE listeners for all accounts.
+    Q_INVOKABLE void start();
 
     Q_INVOKABLE void selectFolder(const QString &folder);
     Q_INVOKABLE void selectThread(int index);
@@ -69,49 +73,85 @@ public:
     Q_INVOKABLE void toggleReadCurrent();
     Q_INVOKABLE void archiveCurrent();
     Q_INVOKABLE void deleteCurrent();
-    Q_INVOKABLE void primaryAction();
-    Q_INVOKABLE void generateReply(const QString &tone);
-    Q_INVOKABLE void askAi(const QString &prompt);
+    Q_INVOKABLE void moveCurrentToInbox();
     Q_INVOKABLE void refresh();
 
-    // Live IMAP Core Integration
-    Q_INVOKABLE void addAccount(const QString &id, const QString &name, const QString &email,
-                                const QString &imapHost, int imapPort,
-                                const QString &username, const QString &password);
-    Q_INVOKABLE void syncAccount(const QString &accountId);
+    // AI
+    Q_INVOKABLE void primaryAction();
+    Q_INVOKABLE void generateReply(const QString &tone);
+    Q_INVOKABLE void askAi(const QString &question);
+
+    // Compose. Each returns an error message, or "" on success.
+    Q_INVOKABLE QVariantMap replyContext(bool replyAll) const;
+    Q_INVOKABLE QString sendMail(const QVariantMap &mail);
+
+    // Accounts & settings. Return an error message, or "".
+    Q_INVOKABLE QVariantMap accountPreset(const QString &provider) const;
+    Q_INVOKABLE QString saveAccount(const QVariantMap &account);
+    Q_INVOKABLE QString beginOAuth(const QVariantMap &account);
+    Q_INVOKABLE QString removeAccount(const QString &id);
+    Q_INVOKABLE QVariantMap loadSettings();
+    Q_INVOKABLE QString saveSettings(const QVariantMap &settings);
+
+    // Shared with tests: formats an RFC 3339 date for the thread list.
+    static QString dateLabel(const QString &rfc3339, const QDateTime &now);
+
     void onCoreEvent(const QString &eventJson);
 
 signals:
     void activeFolderChanged();
     void accountsChanged();
     void threadsChanged();
+    void countsChanged();
     void selectedThreadIndexChanged();
     void currentThreadChanged();
     void searchQueryChanged();
-    void isAiBusyChanged();
-    void aiSummaryChanged();
-    void aiDraftChanged();
+    void aiChanged();
     void aiDrawerOpenChanged();
     void statusMessageChanged();
     void isSyncingChanged();
+    void isSendingChanged();
+    void sendFinished();
+    void sendFailed(const QString &error);
+    void oauthFinished(const QString &email);
+    void oauthFailed(const QString &error);
+    // A desktop notification was clicked: the window should come forward.
+    void activateRequested();
+
+private slots:
+    void onNotificationAction(uint id, const QString &action);
 
 private:
-    void initSampleData();
-    void loadFromCore();
-    QList<EmailItem*> filteredItems() const;
-    void updateCurrentThread();
+    // Runs a core command. On failure returns an invalid QJsonValue and sets *error.
+    QJsonValue call(const char *method, const QJsonValue &params = {}, QString *error = nullptr) const;
+    void reloadAccounts();
+    void reloadThreads(const QString &keepId = {});
+    void reloadCounts();
+    void loadCurrentAi();
+    void setStatus(const QString &msg);
+    QString currentId() const;
+    void moveCurrent(const char *method, const QString &folder, const QString &status);
+    void startAi(const QString &task, const QVariantMap &extra = {});
+    void notifyNewMail(const QJsonObject &event);
 
-    GistEngine *m_coreEngine = nullptr;
+    GistEngine *m_core = nullptr;
     QString m_activeFolder = "inbox";
     QString m_searchQuery;
-    int m_selectedThreadIndex = 0;
-    bool m_isAiBusy = false;
-    bool m_isSyncing = false;
-    QString m_aiSummary;
-    QString m_aiDraft;
-    bool m_aiDrawerOpen = false;
-    QString m_statusMessage;
-
+    int m_selectedThreadIndex = -1;
     QVariantList m_accounts;
-    QList<EmailItem> m_emails;
+    QVariantList m_threads;
+    int m_unread = 0;
+    int m_starred = 0;
+
+    bool m_aiBusy = false;
+    QString m_aiSummary, m_aiDraft, m_aiAnswer, m_aiError;
+    QString m_aiRequestId, m_aiTask, m_aiMessageId;
+    int m_aiSeq = 0;
+    bool m_aiDrawerOpen = false;
+
+    QString m_statusMessage;
+    QSet<QString> m_syncingAccounts;
+    bool m_sending = false;
+    QString m_notifyMode = "all";
+    QHash<uint, QString> m_notifications; // notification id -> message id
 };

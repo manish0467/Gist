@@ -2,7 +2,7 @@
 Type=Application
 Name=Gist
 Comment=Native fast AI email client
-Exec=gist %f
+Exec=gist
 Icon=gist
 Terminal=false
 Categories=Network;Email;Utility;

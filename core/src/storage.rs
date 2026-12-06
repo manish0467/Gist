@@ -1,14 +1,88 @@
-use crate::models::{Account, Message};
-use rusqlite::{params, Connection, Result};
+use crate::models::{Account, AuthKind, Message};
+use rusqlite::{params, Connection, OptionalExtension, Result};
+use std::collections::HashSet;
 use std::sync::Mutex;
+
+const SCHEMA_VERSION: i32 = 2;
+
+const MESSAGE_COLUMNS: &str = "id, account_id, remote_uid, message_id, in_reply_to, refs, sender_name, \
+     sender_email, to_addrs, cc_addrs, subject, snippet, body, date, date_ts, folder, is_unread, \
+     is_starred, is_important, summary";
+
+/// A queued change that still has to be pushed to the IMAP server.
+#[derive(Debug, Clone)]
+pub struct PendingOp {
+    pub id: i64,
+    pub account_id: String,
+    /// "flag_seen", "flag_flagged", "move", "expunge"
+    pub op: String,
+    /// Logical folder the message lived in when the op was queued.
+    pub folder: String,
+    pub uid: u32,
+    /// Op argument: "1"/"0" for flags, destination logical folder for moves.
+    pub arg: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FolderState {
+    pub remote_name: String,
+    pub uid_validity: u32,
+    pub last_uid: u32,
+}
 
 pub struct Storage {
     conn: Mutex<Connection>,
+    legacy_passwords: Mutex<Vec<(String, String)>>,
 }
 
 impl Storage {
     pub fn new(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        let legacy = Self::migrate(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            legacy_passwords: Mutex::new(legacy),
+        })
+    }
+
+    /// Passwords found in a v1 database. The engine moves them into the keyring
+    /// on startup; they are already gone from SQLite at this point.
+    pub fn take_legacy_passwords(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.legacy_passwords.lock().unwrap())
+    }
+
+    fn migrate(conn: &Connection) -> Result<Vec<(String, String)>> {
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let mut legacy = Vec::new();
+
+        if version < 2 {
+            let has_v1_accounts: bool = conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('accounts') WHERE name = 'password'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+
+            if has_v1_accounts {
+                let mut stmt = conn.prepare("SELECT id, password FROM accounts")?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for r in rows {
+                    let (id, pw) = r?;
+                    if !pw.is_empty() {
+                        legacy.push((id, pw));
+                    }
+                }
+                drop(stmt);
+                conn.execute_batch("ALTER TABLE accounts RENAME TO accounts_v1;")?;
+            }
+            // The v1 message cache is incomplete (no dates, flags or headers):
+            // drop it and let the next sync rebuild it.
+            conn.execute_batch("DROP TABLE IF EXISTS messages;")?;
+        }
+
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS accounts (
@@ -17,49 +91,122 @@ impl Storage {
                 email TEXT NOT NULL,
                 imap_host TEXT NOT NULL,
                 imap_port INTEGER NOT NULL,
+                smtp_host TEXT NOT NULL DEFAULT '',
+                smtp_port INTEGER NOT NULL DEFAULT 465,
                 username TEXT NOT NULL,
-                password TEXT NOT NULL
+                auth TEXT NOT NULL DEFAULT 'password',
+                color TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
-                account_id TEXT NOT NULL,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                 remote_uid INTEGER NOT NULL,
+                message_id TEXT NOT NULL DEFAULT '',
+                in_reply_to TEXT NOT NULL DEFAULT '',
+                refs TEXT NOT NULL DEFAULT '',
                 sender_name TEXT NOT NULL,
                 sender_email TEXT NOT NULL,
+                to_addrs TEXT NOT NULL DEFAULT '',
+                cc_addrs TEXT NOT NULL DEFAULT '',
                 subject TEXT NOT NULL,
                 snippet TEXT NOT NULL,
                 body TEXT NOT NULL,
                 date TEXT NOT NULL,
+                date_ts INTEGER NOT NULL DEFAULT 0,
                 folder TEXT NOT NULL,
                 is_unread INTEGER NOT NULL,
                 is_starred INTEGER NOT NULL,
-                summary TEXT NOT NULL,
-                UNIQUE(account_id, folder, remote_uid)
+                is_important INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT ''
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_remote
+                ON messages(account_id, folder, remote_uid) WHERE remote_uid > 0;
+            CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(folder, date_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_msgid ON messages(account_id, message_id);
+
+            CREATE TABLE IF NOT EXISTS folders (
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                logical TEXT NOT NULL,
+                remote_name TEXT NOT NULL,
+                uid_validity INTEGER NOT NULL DEFAULT 0,
+                last_uid INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, logical)
             );
 
-            CREATE INDEX IF NOT EXISTS idx_messages_folder ON messages(folder);
+            CREATE TABLE IF NOT EXISTS pending_ops (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                op TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                uid INTEGER NOT NULL,
+                arg TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
 
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        let has_v1_backup: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts_v1'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_v1_backup {
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO accounts (id, name, email, imap_host, imap_port, smtp_host, smtp_port, username, auth, color)
+                 SELECT id, name, email, imap_host, imap_port, '', 465, username, 'password', '' FROM accounts_v1;
+                 DROP TABLE accounts_v1;",
+            )?;
+        }
+
+        conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))?;
+        Ok(legacy)
     }
+
+    // ---------------------------------------------------------------- accounts
 
     pub fn save_account(&self, acc: &Account) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO accounts (id, name, email, imap_host, imap_port, username, password)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![acc.id, acc.name, acc.email, acc.imap_host, acc.imap_port, acc.username, acc.password],
+            "INSERT INTO accounts (id, name, email, imap_host, imap_port, smtp_host, smtp_port, username, auth, color)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET name = ?2, email = ?3, imap_host = ?4, imap_port = ?5,
+                smtp_host = ?6, smtp_port = ?7, username = ?8, auth = ?9, color = ?10",
+            params![
+                acc.id,
+                acc.name,
+                acc.email,
+                acc.imap_host,
+                acc.imap_port,
+                acc.smtp_host,
+                acc.smtp_port,
+                acc.username,
+                acc.auth.as_str(),
+                acc.color
+            ],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_account(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
         Ok(())
     }
 
     pub fn get_accounts(&self) -> Result<Vec<Account>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, name, email, imap_host, imap_port, username, password FROM accounts")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, email, imap_host, imap_port, smtp_host, smtp_port, username, auth, color
+             FROM accounts ORDER BY rowid",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok(Account {
                 id: row.get(0)?,
@@ -67,87 +214,484 @@ impl Storage {
                 email: row.get(2)?,
                 imap_host: row.get(3)?,
                 imap_port: row.get(4)?,
-                username: row.get(5)?,
-                password: row.get(6)?,
+                smtp_host: row.get(5)?,
+                smtp_port: row.get(6)?,
+                username: row.get(7)?,
+                auth: AuthKind::parse(&row.get::<_, String>(8)?),
+                color: row.get(9)?,
             })
         })?;
-
-        let mut list = Vec::new();
-        for r in rows {
-            list.push(r?);
-        }
-        Ok(list)
+        rows.collect()
     }
 
-    pub fn save_message(&self, msg: &Message) -> Result<()> {
+    pub fn get_account(&self, id: &str) -> Result<Option<Account>> {
+        Ok(self.get_accounts()?.into_iter().find(|a| a.id == id))
+    }
+
+    // ---------------------------------------------------------------- messages
+
+    /// Inserts or updates a message fetched from the server. Returns true when
+    /// the message was not known locally before.
+    pub fn upsert_synced(&self, msg: &Message) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM messages WHERE account_id = ?1 AND folder = ?2 AND remote_uid = ?3",
+                params![msg.account_id, msg.folder, msg.remote_uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            conn.execute(
+                "UPDATE messages SET is_unread = ?2, is_starred = ?3 WHERE id = ?1",
+                params![id, msg.is_unread, msg.is_starred],
+            )?;
+            return Ok(false);
+        }
+
+        // A message we moved or sent locally that now shows up with its real UID.
+        if !msg.message_id.is_empty() {
+            let placeholder: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM messages WHERE account_id = ?1 AND folder = ?2 AND remote_uid = 0
+                     AND message_id = ?3 LIMIT 1",
+                    params![msg.account_id, msg.folder, msg.message_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = placeholder {
+                conn.execute(
+                    "UPDATE messages SET remote_uid = ?2 WHERE id = ?1",
+                    params![id, msg.remote_uid],
+                )?;
+                return Ok(false);
+            }
+        }
+
+        Self::insert(&conn, msg)?;
+        Ok(true)
+    }
+
+    /// Inserts a message that only exists locally so far (e.g. just sent).
+    pub fn insert_local(&self, msg: &Message) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        Self::insert(&conn, msg)
+    }
+
+    fn insert(conn: &Connection, msg: &Message) -> Result<()> {
         conn.execute(
-            "INSERT OR REPLACE INTO messages (
-                id, account_id, remote_uid, sender_name, sender_email, subject, snippet, body, date, folder, is_unread, is_starred, summary
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            &format!(
+                "INSERT OR REPLACE INTO messages ({}) VALUES
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                MESSAGE_COLUMNS
+            ),
             params![
                 msg.id,
                 msg.account_id,
                 msg.remote_uid,
+                msg.message_id,
+                msg.in_reply_to,
+                msg.references,
                 msg.sender_name,
                 msg.sender_email,
+                msg.to_addrs,
+                msg.cc_addrs,
                 msg.subject,
                 msg.snippet,
                 msg.body,
                 msg.date,
+                msg.date_ts,
                 msg.folder,
-                if msg.is_unread { 1 } else { 0 },
-                if msg.is_starred { 1 } else { 0 },
+                msg.is_unread,
+                msg.is_starred,
+                msg.is_important,
                 msg.summary,
             ],
         )?;
         Ok(())
     }
 
-    pub fn get_messages(&self, folder: &str) -> Result<Vec<Message>> {
+    /// `folder` is a logical folder, or "starred" / "all". `query` filters on
+    /// subject, sender and body.
+    pub fn get_messages(&self, folder: &str, query: &str, limit: u32) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
-        let query = if folder == "all" {
-            "SELECT id, account_id, remote_uid, sender_name, sender_email, subject, snippet, body, date, folder, is_unread, is_starred, summary FROM messages ORDER BY id DESC"
-        } else if folder == "starred" {
-            "SELECT id, account_id, remote_uid, sender_name, sender_email, subject, snippet, body, date, folder, is_unread, is_starred, summary FROM messages WHERE is_starred = 1 ORDER BY id DESC"
-        } else {
-            "SELECT id, account_id, remote_uid, sender_name, sender_email, subject, snippet, body, date, folder, is_unread, is_starred, summary FROM messages WHERE folder = ?1 ORDER BY id DESC"
-        };
-
-        let mut list = Vec::new();
-        if folder == "all" || folder == "starred" {
-            let mut stmt = conn.prepare(query)?;
-            let rows = stmt.query_map([], |row| Self::row_to_message(row))?;
-            for r in rows {
-                list.push(r?);
-            }
-        } else {
-            let mut stmt = conn.prepare(query)?;
-            let rows = stmt.query_map([folder], |row| Self::row_to_message(row))?;
-            for r in rows {
-                list.push(r?);
-            }
+        let mut sql = format!("SELECT {} FROM messages WHERE 1 = 1", MESSAGE_COLUMNS);
+        match folder {
+            "all" => {}
+            // Starred mail in Trash is not something anyone wants to see in Starred.
+            "starred" => sql.push_str(" AND is_starred = 1 AND folder != 'trash'"),
+            _ => sql.push_str(" AND folder = ?1"),
         }
-        Ok(list)
+        let pattern = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+        if !query.is_empty() {
+            sql.push_str(
+                " AND (subject LIKE ?2 ESCAPE '\\' OR sender_name LIKE ?2 ESCAPE '\\'
+                   OR sender_email LIKE ?2 ESCAPE '\\' OR body LIKE ?2 ESCAPE '\\')",
+            );
+        } else {
+            sql.push_str(" AND ?2 = ?2");
+        }
+        sql.push_str(" ORDER BY date_ts DESC, rowid DESC LIMIT ?3");
+        if folder == "all" || folder == "starred" {
+            sql = sql.replace("WHERE 1 = 1", "WHERE ?1 = ?1");
+        }
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![folder, pattern, limit], Self::row_to_message)?;
+        rows.collect()
+    }
+
+    pub fn get_message(&self, id: &str) -> Result<Option<Message>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            &format!("SELECT {} FROM messages WHERE id = ?1", MESSAGE_COLUMNS),
+            [id],
+            Self::row_to_message,
+        )
+        .optional()
+    }
+
+    pub fn set_flag(&self, id: &str, column: &str, value: bool) -> Result<()> {
+        let column = match column {
+            "is_unread" => "is_unread",
+            "is_starred" => "is_starred",
+            _ => return Ok(()),
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            &format!("UPDATE messages SET {} = ?2 WHERE id = ?1", column),
+            params![id, value],
+        )?;
+        Ok(())
+    }
+
+    /// Applies server flags to a cached message, unless a local flag change for
+    /// it is still waiting to be pushed.
+    pub fn update_flags(&self, account_id: &str, folder: &str, uid: u32, unread: bool, starred: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET is_unread = ?4, is_starred = ?5
+             WHERE account_id = ?1 AND folder = ?2 AND remote_uid = ?3
+               AND NOT EXISTS (SELECT 1 FROM pending_ops p WHERE p.account_id = ?1 AND p.folder = ?2 AND p.uid = ?3)",
+            params![account_id, folder, uid, unread, starred],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_summary(&self, id: &str, summary: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE messages SET summary = ?2 WHERE id = ?1", params![id, summary])?;
+        Ok(())
+    }
+
+    /// Moves a message locally. Its UID in the destination is unknown until the
+    /// next sync, so it becomes a placeholder (remote_uid = 0).
+    pub fn move_local(&self, id: &str, dest: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET folder = ?2, remote_uid = 0 WHERE id = ?1",
+            params![id, dest],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_message(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Removes cached messages whose UIDs no longer exist on the server.
+    pub fn prune_missing(&self, account_id: &str, folder: &str, server_uids: &HashSet<u32>) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, remote_uid FROM messages WHERE account_id = ?1 AND folder = ?2 AND remote_uid > 0",
+        )?;
+        let gone: Vec<String> = stmt
+            .query_map(params![account_id, folder], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter(|(_, uid)| !server_uids.contains(uid))
+            .map(|(id, _)| id)
+            .collect();
+        drop(stmt);
+        for id in &gone {
+            conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        }
+        Ok(gone.len())
+    }
+
+    /// Drops the whole local cache of a folder (used when UIDVALIDITY changes).
+    pub fn clear_folder(&self, account_id: &str, folder: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM messages WHERE account_id = ?1 AND folder = ?2",
+            params![account_id, folder],
+        )?;
+        Ok(())
+    }
+
+    pub fn counts(&self) -> Result<(i64, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let unread = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE folder = 'inbox' AND is_unread = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let starred = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE is_starred = 1 AND folder != 'trash'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((unread, starred))
+    }
+
+    /// True when the account has sent mail to this address before.
+    pub fn is_known_correspondent(&self, account_id: &str, email: &str) -> Result<bool> {
+        if email.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let pattern = format!("%{}%", email.to_lowercase());
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE account_id = ?1 AND folder = 'sent'
+                 AND (lower(to_addrs) LIKE ?2 OR lower(cc_addrs) LIKE ?2) LIMIT 1",
+                params![account_id, pattern],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<Message> {
-        let is_unread: i32 = row.get(10)?;
-        let is_starred: i32 = row.get(11)?;
         Ok(Message {
             id: row.get(0)?,
             account_id: row.get(1)?,
             remote_uid: row.get(2)?,
-            sender_name: row.get(3)?,
-            sender_email: row.get(4)?,
-            subject: row.get(5)?,
-            snippet: row.get(6)?,
-            body: row.get(7)?,
-            date: row.get(8)?,
-            folder: row.get(9)?,
-            is_unread: is_unread != 0,
-            is_starred: is_starred != 0,
-            summary: row.get(12)?,
+            message_id: row.get(3)?,
+            in_reply_to: row.get(4)?,
+            references: row.get(5)?,
+            sender_name: row.get(6)?,
+            sender_email: row.get(7)?,
+            to_addrs: row.get(8)?,
+            cc_addrs: row.get(9)?,
+            subject: row.get(10)?,
+            snippet: row.get(11)?,
+            body: row.get(12)?,
+            date: row.get(13)?,
+            date_ts: row.get(14)?,
+            folder: row.get(15)?,
+            is_unread: row.get(16)?,
+            is_starred: row.get(17)?,
+            is_important: row.get(18)?,
+            summary: row.get(19)?,
         })
+    }
+
+    // ----------------------------------------------------------------- folders
+
+    pub fn folder_state(&self, account_id: &str, logical: &str) -> Result<Option<FolderState>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT remote_name, uid_validity, last_uid FROM folders WHERE account_id = ?1 AND logical = ?2",
+            params![account_id, logical],
+            |r| {
+                Ok(FolderState {
+                    remote_name: r.get(0)?,
+                    uid_validity: r.get(1)?,
+                    last_uid: r.get(2)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn set_folder_state(&self, account_id: &str, logical: &str, st: &FolderState) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO folders (account_id, logical, remote_name, uid_validity, last_uid)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id, logical) DO UPDATE SET remote_name = ?3, uid_validity = ?4, last_uid = ?5",
+            params![account_id, logical, st.remote_name, st.uid_validity, st.last_uid],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- pending ops
+
+    pub fn enqueue_op(&self, account_id: &str, op: &str, folder: &str, uid: u32, arg: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pending_ops (account_id, op, folder, uid, arg) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![account_id, op, folder, uid, arg],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_ops(&self, account_id: &str) -> Result<Vec<PendingOp>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, op, folder, uid, arg FROM pending_ops WHERE account_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([account_id], |r| {
+            Ok(PendingOp {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                op: r.get(2)?,
+                folder: r.get(3)?,
+                uid: r.get(4)?,
+                arg: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn remove_op(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM pending_ops WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(id: &str) -> Account {
+        Account {
+            id: id.into(),
+            name: "Test".into(),
+            email: "me@example.com".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            username: "me@example.com".into(),
+            auth: AuthKind::Password,
+            color: String::new(),
+        }
+    }
+
+    fn msg(acc: &str, folder: &str, uid: u32, mid: &str, ts: i64) -> Message {
+        Message {
+            id: format!("{}:{}:{}", acc, folder, uid),
+            account_id: acc.into(),
+            remote_uid: uid,
+            message_id: mid.into(),
+            subject: format!("Subject {}", uid),
+            sender_name: "Alice".into(),
+            sender_email: "alice@example.com".into(),
+            folder: folder.into(),
+            date_ts: ts,
+            is_unread: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn upsert_orders_and_dedupes() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        assert!(s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 100)).unwrap());
+        assert!(s.upsert_synced(&msg("a", "inbox", 2, "<2@x>", 300)).unwrap());
+        assert!(!s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 100)).unwrap());
+
+        let list = s.get_messages("inbox", "", 100).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].remote_uid, 2, "newest first");
+    }
+
+    #[test]
+    fn moved_placeholder_gets_real_uid() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        s.upsert_synced(&msg("a", "inbox", 7, "<7@x>", 100)).unwrap();
+        s.move_local("a:inbox:7", "archive").unwrap();
+        s.move_local("a:inbox:7", "archive").unwrap();
+
+        // The archive sync later sees the same message under a new UID.
+        let fresh = s.upsert_synced(&msg("a", "archive", 42, "<7@x>", 100)).unwrap();
+        assert!(!fresh);
+        let archived = s.get_messages("archive", "", 10).unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].remote_uid, 42);
+        assert_eq!(archived[0].id, "a:inbox:7");
+    }
+
+    #[test]
+    fn search_counts_and_prune() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 1)).unwrap();
+        s.upsert_synced(&msg("a", "inbox", 2, "<2@x>", 2)).unwrap();
+        s.set_flag("a:inbox:2", "is_starred", true).unwrap();
+
+        assert_eq!(s.get_messages("inbox", "Subject 2", 10).unwrap().len(), 1);
+        assert_eq!(s.get_messages("inbox", "100%", 10).unwrap().len(), 0);
+        assert_eq!(s.get_messages("starred", "", 10).unwrap().len(), 1);
+        assert_eq!(s.counts().unwrap(), (2, 1));
+
+        let keep: HashSet<u32> = [2].into_iter().collect();
+        assert_eq!(s.prune_missing("a", "inbox", &keep).unwrap(), 1);
+        assert_eq!(s.get_messages("inbox", "", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrates_v1_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL,
+                   imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL);
+                 INSERT INTO accounts VALUES ('acc1', 'Work', 'me@w.io', 'imap.w.io', 993, 'me', 'hunter2');
+                 CREATE TABLE messages (id TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+        }
+        let s = Storage::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(s.take_legacy_passwords(), vec![("acc1".to_string(), "hunter2".to_string())]);
+        let accs = s.get_accounts().unwrap();
+        assert_eq!(accs.len(), 1);
+        assert_eq!(accs[0].imap_host, "imap.w.io");
+
+        // Password column is gone for good.
+        let c = s.conn.lock().unwrap();
+        let has_pw: Option<i64> = c
+            .query_row("SELECT 1 FROM pragma_table_info('accounts') WHERE name='password'", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert!(has_pw.is_none());
+    }
+
+    #[test]
+    fn known_correspondent() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        let mut sent = msg("a", "sent", 1, "<s@x>", 1);
+        sent.to_addrs = "Bob <Bob@Example.com>".into();
+        s.upsert_synced(&sent).unwrap();
+        assert!(s.is_known_correspondent("a", "bob@example.com").unwrap());
+        assert!(!s.is_known_correspondent("a", "eve@example.com").unwrap());
     }
 }

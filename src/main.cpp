@@ -14,7 +14,7 @@
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setApplicationName("gist");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
 
     // Match Wayland app_id and desktop entry icon
     app.setDesktopFileName("gist");
@@ -37,6 +37,9 @@ int main(int argc, char *argv[]) {
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+
+    // Network work starts once the window is up.
+    backend.start();
 
     return app.exec();
 }

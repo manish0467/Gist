@@ -1,29 +1,247 @@
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
+#include <QTemporaryDir>
 #include <QtTest>
+
 #include "backend.h"
 #include "theme.h"
 #include "translator.h"
 
+// UI-level tests against a real core engine on a temporary database. Nothing
+// here touches the network or the real keyring.
 class GistTests : public QObject {
     Q_OBJECT
 
+    QTemporaryDir *m_dir = nullptr;
+
+    // Creates the schema, then fills it with one account and a few messages.
+    void seed() {
+        { Backend schema(m_dir->path()); }
+        auto db = QSqlDatabase::addDatabase("QSQLITE", "seed");
+        db.setDatabaseName(m_dir->path() + "/gist.db");
+        QVERIFY(db.open());
+        QSqlQuery q(db);
+        QVERIFY(q.exec("INSERT INTO accounts (id, name, email, imap_host, imap_port, smtp_host, smtp_port, username, auth, color) "
+                       "VALUES ('a', 'Ada', 'ada@example.com', '127.0.0.1', 1, '127.0.0.1', 1, 'ada', 'password', '#64D2FF')"));
+        auto add = [&](const QString &id, const QString &folder, int uid, const QString &from, const QString &to,
+                       const QString &subject, qint64 ts, bool unread) {
+            q.prepare("INSERT INTO messages (id, account_id, remote_uid, message_id, refs, sender_name, sender_email, "
+                      "to_addrs, cc_addrs, subject, snippet, body, date, date_ts, folder, is_unread, is_starred) "
+                      "VALUES (?, 'a', ?, ?, '<root@x>', ?, ?, ?, 'Carol <carol@example.com>, ada@example.com', ?, ?, ?, ?, ?, ?, ?, 0)");
+            q.addBindValue(id);
+            q.addBindValue(uid);
+            q.addBindValue("<" + id + "@x>");
+            q.addBindValue(from.section('<', 0, 0).trimmed());
+            q.addBindValue(from.section('<', 1).remove('>'));
+            q.addBindValue(to);
+            q.addBindValue(subject);
+            q.addBindValue("snippet " + subject);
+            q.addBindValue("Line one\nLine two of " + subject);
+            q.addBindValue(QDateTime::fromSecsSinceEpoch(ts, QTimeZone::UTC).toString(Qt::ISODate));
+            q.addBindValue(ts);
+            q.addBindValue(folder);
+            q.addBindValue(unread ? 1 : 0);
+            QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
+        };
+        add("m1", "inbox", 1, "Bob <bob@example.com>", "Ada <ada@example.com>", "Old news", 1000, false);
+        add("m2", "inbox", 2, "Bob <bob@example.com>", "Ada <ada@example.com>", "Lunch plans", 3000, true);
+        add("m3", "inbox", 3, "Eve <eve@example.com>", "Ada <ada@example.com>", "Re: Invoice", 2000, true);
+        add("m4", "archive", 4, "Zed <zed@example.com>", "Ada <ada@example.com>", "Archived thing", 500, false);
+        db.close();
+        db = QSqlDatabase();
+        QSqlDatabase::removeDatabase("seed");
+    }
+
+    int pendingOps() {
+        int n = -1;
+        {
+            auto db = QSqlDatabase::addDatabase("QSQLITE", "probe");
+            db.setDatabaseName(m_dir->path() + "/gist.db");
+            if (db.open()) {
+                QSqlQuery q("SELECT COUNT(*) FROM pending_ops", db);
+                if (q.next())
+                    n = q.value(0).toInt();
+            }
+        }
+        QSqlDatabase::removeDatabase("probe");
+        return n;
+    }
+
 private slots:
-    void testInitialDataLoaded() {
-        Backend backend;
-        QVERIFY(!backend.threads().isEmpty());
+    void initTestCase() {
+        qputenv("GIST_SECRET_BACKEND", "memory");
+    }
+
+    void init() {
+        m_dir = new QTemporaryDir;
+        QVERIFY(m_dir->isValid());
+    }
+
+    void cleanup() {
+        delete m_dir;
+        m_dir = nullptr;
+    }
+
+    void testFreshStartHasNoFakeData() {
+        Backend backend(m_dir->path());
+        QVERIFY(backend.threads().isEmpty());
+        QVERIFY(!backend.hasAccounts());
+        QCOMPARE(backend.unreadCount(), 0);
         QCOMPARE(backend.activeFolder(), QString("inbox"));
+        QVERIFY(backend.currentThread().isEmpty());
+        // Actions on an empty view are harmless.
+        backend.archiveCurrent();
+        backend.nextThread();
+        backend.primaryAction();
     }
 
-    void testThreadSelection() {
-        Backend backend;
-        backend.selectThread(1);
-        QCOMPARE(backend.selectedThreadIndex(), 1);
-        QCOMPARE(backend.currentThread().value("id").toString(), QString("2"));
+    void testThreadsNewestFirstAndCounts() {
+        seed();
+        Backend backend(m_dir->path());
+        QVERIFY(backend.hasAccounts());
+        const auto t = backend.threads();
+        QCOMPARE(t.size(), 3);
+        QCOMPARE(t[0].toMap().value("id").toString(), QString("m2"));
+        QCOMPARE(t[1].toMap().value("id").toString(), QString("m3"));
+        QCOMPARE(t[0].toMap().value("accountColor").toString(), QString("#64D2FF"));
+        QCOMPARE(backend.unreadCount(), 2);
+        QCOMPARE(backend.selectedThreadIndex(), 0);
     }
 
-    void testFolderFiltering() {
-        Backend backend;
+    void testOpeningMarksReadAndPersists() {
+        seed();
+        {
+            Backend backend(m_dir->path());
+            backend.selectThread(1); // m3, unread
+            QCOMPARE(backend.currentThread().value("id").toString(), QString("m3"));
+            QCOMPARE(backend.currentThread().value("isUnread").toBool(), false);
+            QCOMPARE(backend.unreadCount(), 1);
+        }
+        QCOMPARE(pendingOps(), 1); // \Seen queued for the server
+        Backend reopened(m_dir->path());
+        QCOMPARE(reopened.unreadCount(), 1);
+    }
+
+    void testArchiveStarAndFolders() {
+        seed();
+        Backend backend(m_dir->path());
+        backend.selectThread(0);
+        backend.toggleStarCurrent();
+        QCOMPARE(backend.starredCount(), 1);
+        QVERIFY(backend.currentThread().value("isStarred").toBool());
+
+        backend.archiveCurrent();
+        QCOMPARE(backend.threads().size(), 2);
+        QCOMPARE(backend.selectedThreadIndex(), 0); // stays in place for j/k flow
+        QCOMPARE(backend.currentThread().value("id").toString(), QString("m3"));
+
+        backend.selectFolder("archive");
+        QCOMPARE(backend.threads().size(), 2);
         backend.selectFolder("starred");
-        QCOMPARE(backend.activeFolder(), QString("starred"));
+        QCOMPARE(backend.threads().size(), 1);
+
+        backend.selectFolder("archive");
+        backend.selectThread(0);
+        backend.moveCurrentToInbox();
+        backend.selectFolder("inbox");
+        QCOMPARE(backend.threads().size(), 3);
+    }
+
+    void testDeleteGoesToTrashThenForever() {
+        seed();
+        Backend backend(m_dir->path());
+        backend.deleteCurrent();
+        backend.selectFolder("trash");
+        QCOMPARE(backend.threads().size(), 1);
+        backend.deleteCurrent();
+        QVERIFY(backend.threads().isEmpty());
+    }
+
+    void testSearch() {
+        seed();
+        Backend backend(m_dir->path());
+        backend.setSearchQuery("invoice");
+        QCOMPARE(backend.threads().size(), 1);
+        QCOMPARE(backend.currentThread().value("id").toString(), QString("m3"));
+        backend.setSearchQuery("");
+        QCOMPARE(backend.threads().size(), 3);
+    }
+
+    void testReplyContext() {
+        seed();
+        Backend backend(m_dir->path());
+        backend.selectThread(0); // m2 from Bob
+        const auto r = backend.replyContext(false);
+        QCOMPARE(r.value("to").toString(), QString("Bob <bob@example.com>"));
+        QCOMPARE(r.value("subject").toString(), QString("Re: Lunch plans"));
+        QCOMPARE(r.value("inReplyTo").toString(), QString("<m2@x>"));
+        QCOMPARE(r.value("references").toString(), QString("<root@x> <m2@x>"));
+        QVERIFY(r.value("quote").toString().contains("> Line two of Lunch plans"));
+        QVERIFY(r.value("cc").toString().isEmpty());
+
+        const auto all = backend.replyContext(true);
+        // Own address dropped, Carol kept, Bob not duplicated.
+        QCOMPARE(all.value("cc").toString(), QString("Carol <carol@example.com>"));
+
+        backend.selectThread(1); // "Re: Invoice" keeps a single Re:
+        QCOMPARE(backend.replyContext(false).value("subject").toString(), QString("Re: Invoice"));
+    }
+
+    void testSendValidatesBeforeQueueing() {
+        seed();
+        Backend backend(m_dir->path());
+        const QString err = backend.sendMail({{"accountId", "a"}, {"to", ""}, {"subject", "x"}, {"body", "y"}});
+        QVERIFY2(err.contains("recipient"), qPrintable(err));
+        QVERIFY(!backend.isSending());
+        QVERIFY(!backend.sendMail({{"accountId", "nope"}, {"to", "b@x.io"}}).isEmpty());
+    }
+
+    void testAccountsAndSettings() {
+        Backend backend(m_dir->path());
+        QVERIFY(backend.saveAccount({{"email", "ada@example.com"}, {"imapHost", "127.0.0.1"}, {"imapPort", 1}}).contains("password"));
+        QVERIFY(backend.saveAccount({{"email", "not-an-email"}, {"imapHost", "x"}, {"password", "p"}}).contains("email"));
+        QCOMPARE(backend.saveAccount({{"email", "ada@example.com"}, {"imapHost", "127.0.0.1"}, {"imapPort", 1}, {"password", "pw"}}), QString());
+        QVERIFY(backend.hasAccounts());
+        const QString id = backend.accounts().first().toMap().value("id").toString();
+
+        QCOMPARE(backend.saveSettings({{"ai.provider", "anthropic"}, {"ai_key.anthropic", "sk-test"}, {"notify.mode", "important"}}), QString());
+        const auto s = backend.loadSettings();
+        QCOMPARE(s.value("ai_provider").toString(), QString("anthropic"));
+        QVERIFY(s.value("ai_has_key").toMap().value("anthropic").toBool());
+        QVERIFY(!s.contains("ai_key.anthropic")); // keys never come back out
+        QVERIFY(!backend.saveSettings({{"bogus", "1"}}).isEmpty());
+
+        QVERIFY(backend.accountPreset("gmail").value("oauth").toString() == "oauth_google");
+        QCOMPARE(backend.removeAccount(id), QString());
+        QVERIFY(!backend.hasAccounts());
+    }
+
+    void testAiStreamingIgnoresStaleRequests() {
+        seed();
+        Backend backend(m_dir->path());
+        backend.saveSettings({{"ai.provider", "ollama"}, {"ai.ollama.base_url", "http://127.0.0.1:9"}});
+        backend.primaryAction(); // request ai-1 (its real result will be an error, delivered later)
+        QVERIFY(backend.isAiBusy());
+        QVERIFY(backend.aiDrawerOpen());
+        backend.onCoreEvent(R"({"event":"ai_chunk","request_id":"ai-1","text":"• One"})");
+        backend.onCoreEvent(R"({"event":"ai_chunk","request_id":"ai-0","text":"stale"})");
+        QCOMPARE(backend.aiSummary(), QString("• One"));
+        backend.onCoreEvent(R"({"event":"ai_finished","request_id":"ai-1","task":"summarize","text":"• One\n• Two"})");
+        QVERIFY(!backend.isAiBusy());
+        QCOMPARE(backend.currentThread().value("summary").toString(), QString("• One\n• Two"));
+
+        // The real request against the closed port reports an error for a newer request.
+        backend.generateReply("brief");
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.aiError().isEmpty(), 5000);
+        QVERIFY(backend.aiError().contains("Ollama"));
+    }
+
+    void testDateLabel() {
+        const QDateTime now(QDate(2026, 12, 6), QTime(15, 0));
+        QVERIFY(!Backend::dateLabel(now.addSecs(-3600).toUTC().toString(Qt::ISODate), now).isEmpty());
+        QCOMPARE(Backend::dateLabel(now.addDays(-1).toUTC().toString(Qt::ISODate), now), QString("Yesterday"));
+        QVERIFY(Backend::dateLabel("garbage", now).isEmpty());
     }
 
     void testThemeDefaultAccent() {

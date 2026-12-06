@@ -2,9 +2,16 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+
+# Tests never touch the real keyring.
+export GIST_SECRET_BACKEND=memory
+
+echo "Testing Rust core..."
+(cd "$ROOT/core" && cargo test --release --quiet)
+
+echo "Testing Qt UI..."
 mkdir -p "$ROOT/build/tests"
 cd "$ROOT/build/tests"
-
 qmake6 "$ROOT/tests/gist_tests.pro"
 make -j"$(nproc)"
 QT_QPA_PLATFORM=offscreen ./gist_tests

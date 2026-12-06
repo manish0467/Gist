@@ -5,8 +5,9 @@ TARGET = gist
 TEMPLATE = app
 
 INCLUDEPATH += core/include
-LIBS += -L$$PWD/core/target/release -lgist_core -lssl -lcrypto
-QMAKE_RPATHDIR += $$PWD/core/target/release
+# Link the Rust core statically so the installed binary is self-contained.
+LIBS += $$PWD/core/target/release/libgist_core.a -ldbus-1 -lssl -lcrypto -lpthread -ldl -lm
+PRE_TARGETDEPS += $$PWD/core/target/release/libgist_core.a
 
 HEADERS += \
     src/backend.h \
