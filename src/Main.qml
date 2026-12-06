@@ -108,6 +108,7 @@ ApplicationWindow {
     Connections {
         target: backend
         function onActivateRequested() { win.raise(); win.requestActivate() }
+        function onMailtoRequested(link) { composeDialog.openMailto(link) }
     }
 
     Component.onCompleted: if (!backend.hasAccounts) accountDialog.openNew()
@@ -1213,7 +1214,10 @@ ApplicationWindow {
             subjectField.text = m.subject || ""
             bodyArea.text = m.body || ""
             open()
-            (toField.text.length > 0 ? subjectField : toField).forceActiveFocus()
+            // Not "(cond ? a : b).forceActiveFocus()": after open() with no
+            // semicolon, JavaScript reads that as open()(…).
+            const first = toField.text.length > 0 ? subjectField : toField
+            first.forceActiveFocus()
         }
         function send() {
             const files = [], forward = []

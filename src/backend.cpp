@@ -864,6 +864,12 @@ void Backend::onNotificationAction(uint id, const QString &action) {
     emit activateRequested();
 }
 
+void Backend::Open(const QString &link) {
+    emit activateRequested();
+    if (link.startsWith("mailto:", Qt::CaseInsensitive))
+        emit mailtoRequested(link);
+}
+
 // ------------------------------------------------------------------ helpers
 
 QString Backend::dateLabel(const QString &rfc3339, const QDateTime &now) {

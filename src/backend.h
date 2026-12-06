@@ -17,6 +17,8 @@
 // core's SQLite store; this class keeps the current view of it.
 class Backend : public QObject {
     Q_OBJECT
+    // Only Open() is exported on D-Bus (see main.cpp: one Gist per session).
+    Q_CLASSINFO("D-Bus Interface", "io.github.manish0467.GistMail")
     Q_PROPERTY(QString activeFolder READ activeFolder NOTIFY activeFolderChanged)
     Q_PROPERTY(int unreadCount READ unreadCount NOTIFY countsChanged)
     Q_PROPERTY(int starredCount READ starredCount NOTIFY countsChanged)
@@ -128,8 +130,16 @@ signals:
     void sendFailed(const QString &error);
     void oauthFinished(const QString &email);
     void oauthFailed(const QString &error);
-    // A desktop notification was clicked: the window should come forward.
+    // A desktop notification was clicked, or Gist was launched again: the
+    // window should come forward.
     void activateRequested();
+    // A mailto: link to open in the composer.
+    void mailtoRequested(const QString &link);
+
+public slots:
+    // Called by a second launch of Gist (gist-mail [mailto:link]) on the
+    // running one: brings the window forward and opens the link, if any.
+    Q_SCRIPTABLE void Open(const QString &link);
 
 private slots:
     void onNotificationAction(uint id, const QString &action);
