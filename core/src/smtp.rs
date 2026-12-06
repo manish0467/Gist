@@ -124,7 +124,11 @@ pub fn send(account: &Account, cred: &Credential, msg: &MimeMessage) -> Result<(
         return Err("No SMTP server configured for this account.".into());
     }
     let host = account.smtp_host.trim();
-    let builder = if account.smtp_port == 465 {
+    // Port 465 is TLS from the start; others (587, 25) upgrade with STARTTLS.
+    // GIST_SMTP_IMPLICIT_TLS is for bin/test-live: its test server offers TLS
+    // only on port 3465, and containers cannot use 465 without root.
+    let implicit_tls = account.smtp_port == 465 || std::env::var_os("GIST_SMTP_IMPLICIT_TLS").is_some();
+    let builder = if implicit_tls {
         SmtpTransport::relay(host)
     } else {
         SmtpTransport::starttls_relay(host)

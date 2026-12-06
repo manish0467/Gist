@@ -39,6 +39,8 @@ pub struct Engine {
     workers: Mutex<HashMap<String, Arc<Worker>>>,
     /// Partial messages whose full source is being downloaded right now.
     loading: Mutex<HashSet<String>>,
+    /// Accounts whose server cannot answer partial fetches readably.
+    whole_fetch: Mutex<HashSet<String>>,
     shutdown: AtomicBool,
 }
 
@@ -65,6 +67,7 @@ impl Engine {
             emit: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             loading: Mutex::new(HashSet::new()),
+            whole_fetch: Mutex::new(HashSet::new()),
             shutdown: AtomicBool::new(false),
         }))
     }
@@ -466,6 +469,19 @@ impl Engine {
 
     /// Returns (messages added, new inbox mail worth announcing).
     fn sync_once(&self, account: &Account) -> Result<(usize, Vec<Message>), String> {
+        match self.sync_pass(account) {
+            Err(e) if e == imapc::PARTIAL_FETCH_UNREADABLE => {
+                // Remembered until Gist restarts; the next pass fetches whole
+                // messages from this account's server.
+                self.whole_fetch.lock().unwrap().insert(account.id.clone());
+                self.sync_pass(account)
+            }
+            other => other,
+        }
+    }
+
+    fn sync_pass(&self, account: &Account) -> Result<(usize, Vec<Message>), String> {
+        let whole_only = self.whole_fetch.lock().unwrap().contains(&account.id);
         let cred = oauth::credential(&self.storage, account)?;
         let mut session = imapc::connect(account, &cred)?;
         let caps = imapc::capabilities(&mut session);
@@ -496,7 +512,15 @@ impl Engine {
                 self.emit(json!({"event": "sync_progress", "account_id": account.id, "folder": logical,
                                  "done": done, "total": total}));
             };
-            let res = imapc::sync_folder(&mut session, &self.storage, account, logical, &remote, caps.gmail, &mut progress)?;
+            let res = match imapc::sync_folder(
+                &mut session, &self.storage, account, logical, &remote, caps.gmail, whole_only, &mut progress,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = session.logout();
+                    return Err(e);
+                }
+            };
             added += res.new_messages.len();
             if *logical == "inbox" && res.incremental {
                 announce.extend(res.new_messages.into_iter().filter(|m| m.is_unread));
@@ -565,14 +589,24 @@ impl Engine {
                     let _ = session.logout();
                     return;
                 }
-                let outcome = match session.idle() {
-                    Ok(handle) => handle.wait_with_timeout(IDLE_REFRESH),
-                    Err(e) => Err(e),
-                };
+                // The imap crate panics (unreachable!) when the server answers
+                // IDLE with NO or BAD. Treat that like a dropped connection
+                // instead of losing this account's new-mail watch for good.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    session.idle().and_then(|handle| handle.wait_with_timeout(IDLE_REFRESH))
+                }));
                 match outcome {
-                    Ok(imap::extensions::idle::WaitOutcome::MailboxChanged) => self.sync_blocking(account_id),
-                    Ok(imap::extensions::idle::WaitOutcome::TimedOut) => {}
-                    Err(_) => break, // reconnect
+                    Ok(Ok(imap::extensions::idle::WaitOutcome::MailboxChanged)) => self.sync_blocking(account_id),
+                    Ok(Ok(imap::extensions::idle::WaitOutcome::TimedOut)) => {}
+                    Ok(Err(_)) => break, // reconnect
+                    Err(_) => {
+                        // The session is in an unknown state: drop it and
+                        // check for mail as servers without IDLE get it,
+                        // then try IDLE again on a new connection.
+                        self.sleep_while_alive(account_id, POLL_INTERVAL);
+                        self.sync_blocking(account_id);
+                        break;
+                    }
                 }
             }
             self.sleep_while_alive(account_id, Duration::from_secs(5));

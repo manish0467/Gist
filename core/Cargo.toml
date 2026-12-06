@@ -14,6 +14,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 native-tls = "0.2"
 imap = "2.4"
+# TCP keepalive, so a dead IMAP connection is noticed during IDLE.
+socket2 = { version = "0.6", features = ["all"] }
 mail-parser = "0.9"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "native-tls", "builder", "hostname"] }
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }

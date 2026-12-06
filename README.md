@@ -52,6 +52,7 @@ Run it as `gist-mail`.
 ```sh
 bin/build     # Rust core (release) + Qt UI  ->  build/gist-mail
 bin/test      # Rust unit tests + Qt UI tests (offscreen, in-memory keyring)
+bin/test-live # sending, Sent and IDLE against a real mail server (needs podman or docker)
 bin/install   # package this working tree with makepkg and install it
 ```
 
@@ -138,8 +139,9 @@ another directory.
   in, commit and push. For later releases: `bin/bump-version X.Y.Z`, tag, then
   `updpkgsums` and regenerate `.SRCINFO`.
 - **Test against live servers**: Gmail sign-in and sync work on a real
-  account. IDLE, SMTP sending and Microsoft 365 sign-in are covered by unit
-  tests only so far.
+  account, and sending and IDLE are checked against a real server by
+  `bin/test-live`. Sending through Gmail and Microsoft 365 sign-in still need
+  a run on real accounts.
 - **Translations**: Danish strings for the account and settings dialogs.
 
 ## License

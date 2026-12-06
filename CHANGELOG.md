@@ -25,6 +25,28 @@
 ### Fixed
 - Opening a `mailto:` link from an email threw a script error and left the
   composer without focus.
+- Mail arriving in a folder that was empty at the first sync (a new
+  account's Inbox, for one) was stored but never announced.
+- New mail could stop arriving for up to about 15 minutes after a suspend or
+  a network change: the IDLE connection had died silently and nothing
+  noticed. TCP keepalive now detects it within two minutes and Gist
+  reconnects.
+- A server refusing IDLE stopped the new-mail watch for that account until
+  Gist was restarted; Gist now checks every five minutes and tries IDLE
+  again.
+- A server whose replies to the 32 KB first-sync fetch cannot be read no
+  longer fails every sync: Gist reconnects and fetches whole messages.
+- Servers whose name resolves to several addresses are tried address by
+  address, so a broken IPv6 route no longer blocks the connection.
+- A message in two folders (sent to yourself, a list you post to) counted
+  twice in its conversation.
+
+### Tests
+- `bin/test-live` runs Gist against a real IMAP/SMTP server (GreenMail in
+  Podman or Docker): sending, saving to Sent, new mail arriving through IDLE
+  in about half a second, and replies joining their conversation.
+  `--restart` also stops the server for 20 seconds and checks that the IDLE
+  watch reconnects by itself.
 
 ## 0.3.0 — 2026-12-06
 

@@ -778,7 +778,10 @@ impl Storage {
         };
 
         let mut whole = conn.prepare_cached(
-            "SELECT COUNT(*), MAX(is_starred), MAX(has_attachments) FROM messages
+            // A message kept in two folders (sent to yourself: Inbox and
+            // Sent) counts once, as get_thread shows it once.
+            "SELECT COUNT(DISTINCT CASE WHEN message_id != '' THEN message_id ELSE id END),
+                    MAX(is_starred), MAX(has_attachments) FROM messages
              WHERE thread_id = ?1 AND (folder = 'trash') = ?2",
         )?;
         let mut out: Vec<ThreadRow> = Vec::new();
@@ -1113,6 +1116,10 @@ mod tests {
         let thread = s.get_thread(&rows[0].latest.thread_id, false).unwrap();
         let order: Vec<_> = thread.iter().map(|m| m.message_id.as_str()).collect();
         assert_eq!(order, vec!["<root@x>", "<me@x>", "<back@x>"]);
+
+        // A copy of your reply that also landed in the Inbox counts once.
+        s.upsert_synced(&reply("a", "inbox", 4, "<me@x>", "<root@x>", 200), &[], None).unwrap();
+        assert_eq!(s.list_threads("inbox", "", 50).unwrap()[0].count, 3);
 
         // The Sent folder shows the same conversation once.
         let sent = s.list_threads("sent", "", 50).unwrap();

@@ -22,18 +22,38 @@ const FETCH_CHUNK: usize = 40;
 /// and a text preview, and the rest is downloaded when they are opened.
 const PREVIEW_BYTES: usize = 32 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(90);
+/// sync_folder's error when the server's reply to a partial fetch cannot be
+/// read: sync again on a new connection with whole_only set.
+pub const PARTIAL_FETCH_UNREADABLE: &str = "partial fetch reply unreadable";
 
 pub fn connect(account: &Account, cred: &Credential) -> Result<Session, String> {
     let host = account.imap_host.trim();
-    let addr = (host, account.imap_port)
+    let addrs: Vec<_> = (host, account.imap_port)
         .to_socket_addrs()
         .map_err(|e| format!("Cannot resolve {}: {}", host, e))?
-        .next()
-        .ok_or_else(|| format!("Cannot resolve {}", host))?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(20))
-        .map_err(|e| format!("Cannot reach {}:{}: {}", host, account.imap_port, e))?;
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("Cannot resolve {}", host));
+    }
+    // Try every address: on a network with broken IPv6 the first (IPv6)
+    // one can fail while IPv4 works.
+    let mut last_error = None;
+    let mut tcp = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(if addrs.len() > 1 { 10 } else { 20 })) {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
+            Err(e) => last_error = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        format!("Cannot reach {}:{}: {}", host, account.imap_port, last_error.map(|e| e.to_string()).unwrap_or_default())
+    })?;
     tcp.set_read_timeout(Some(IO_TIMEOUT)).ok();
     tcp.set_write_timeout(Some(IO_TIMEOUT)).ok();
+    watch_for_dead_peer(&tcp);
 
     let tls = TlsConnector::new().map_err(|e| format!("TLS init error: {}", e))?;
     let client = if account.imap_port == 143 {
@@ -55,6 +75,22 @@ pub fn connect(account: &Account, cred: &Credential) -> Result<Session, String> 
             .authenticate("XOAUTH2", &XOAuth2 { user: account.username.clone(), token: token.clone() })
             .map_err(|(e, _)| format!("IMAP OAuth login failed for {}: {}", account.username, e)),
     }
+}
+
+/// The imap crate clears the socket's read timeout after every IDLE wait, so
+/// a connection that died silently (suspend, a network change) would block
+/// the next read until the kernel gives up, which takes about 15 minutes.
+/// Keepalive probes and a user timeout make it fail within two minutes
+/// instead, and the IDLE loop reconnects.
+fn watch_for_dead_peer(tcp: &TcpStream) {
+    let sock = socket2::SockRef::from(tcp);
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15))
+        .with_retries(4);
+    let _ = sock.set_tcp_keepalive(&probes);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = sock.set_tcp_user_timeout(Some(IO_TIMEOUT));
 }
 
 pub struct Capabilities {
@@ -156,6 +192,8 @@ pub fn sync_folder(
     logical: &str,
     remote: &str,
     gmail: bool,
+    // Fetch whole messages instead of the first PREVIEW_BYTES of each.
+    whole_only: bool,
     // Called after each fetched chunk with (messages fetched, messages to fetch),
     // so the UI can show mail while a long first sync is still running.
     progress: &mut dyn FnMut(usize, usize),
@@ -173,7 +211,9 @@ pub fn sync_folder(
         storage.clear_folder(&account.id, logical).map_err(|e| e.to_string())?;
         state = FolderState::default();
     }
-    let incremental = state.last_uid > 0;
+    // Synced before, even if the folder was empty then (last_uid 0): mail
+    // arriving now is new and is announced. Only a first sync is not.
+    let incremental = !state.remote_name.is_empty();
 
     let server_uids: HashSet<u32> = session
         .uid_search(search_query(logical, gmail, remote))
@@ -200,18 +240,26 @@ pub fn sync_folder(
 
     let mut new_messages = Vec::new();
     let mut fetched = 0;
+    // BODY.PEEK keeps the server from marking everything as read.
+    let partial_query = format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.{}>)", PREVIEW_BYTES);
+    let whole_query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])";
     for chunk in fresh.chunks(FETCH_CHUNK) {
         let set = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-        // BODY.PEEK keeps the server from marking everything as read.
-        let fetches = session
-            .uid_fetch(&set, format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.{}>)", PREVIEW_BYTES))
-            .map_err(|e| format!("Fetch failed in {}: {}", remote, e))?;
+        let fetches = match session.uid_fetch(&set, if whole_only { whole_query } else { partial_query.as_str() }) {
+            Ok(f) => f,
+            // Some servers answer partial fetches in a form that cannot be
+            // parsed (GreenMail writes "BODY[]<0>{n}" without the space). The
+            // rest of the reply is still unread, so this session is unusable:
+            // the caller reconnects and fetches whole messages.
+            Err(imap::error::Error::Parse(_)) if !whole_only => return Err(PARTIAL_FETCH_UNREADABLE.into()),
+            Err(e) => return Err(format!("Fetch failed in {}: {}", remote, e)),
+        };
         for f in fetches.iter() {
             let (Some(uid), Some(raw)) = (f.uid, f.body()) else { continue };
             let (seen, flagged) = flag_bits(f.flags());
             let internal_ts = f.internal_date().map(|d| d.timestamp()).unwrap_or(0);
             // Without a size from the server, assume what arrived is everything.
-            let whole = f.size.map_or(true, |size| raw.len() >= size as usize);
+            let whole = whole_only || f.size.map_or(true, |size| raw.len() >= size as usize);
             let parsed = if whole {
                 parse_message(raw, account, logical, uid, validity, internal_ts)
             } else {
@@ -382,6 +430,25 @@ mod tests {
         assert!(!m.contains_key("archive"));
     }
 
+}
+
+#[cfg(test)]
+mod dead_peer_tests {
+    use super::*;
+
+    #[test]
+    fn imap_sockets_notice_a_silent_peer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        watch_for_dead_peer(&tcp);
+        let sock = socket2::SockRef::from(&tcp);
+        assert!(sock.keepalive().unwrap());
+        assert_eq!(sock.tcp_keepalive_time().unwrap(), Duration::from_secs(60));
+        assert_eq!(sock.tcp_keepalive_interval().unwrap(), Duration::from_secs(15));
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), 4);
+        #[cfg(target_os = "linux")]
+        assert_eq!(sock.tcp_user_timeout().unwrap(), Some(IO_TIMEOUT));
+    }
 }
 
 #[cfg(test)]
