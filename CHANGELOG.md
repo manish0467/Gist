@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-07
 
 ### Added
 - Conversations. The message list shows one row per conversation, with how

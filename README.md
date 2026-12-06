@@ -133,7 +133,7 @@ another directory.
 ## Roadmap
 
 - **Publish to the AUR** as `gist-mail`. `pkgbuild/PKGBUILD` and `.SRCINFO`
-  are ready and build from the v0.3.0 tarball; waiting on AUR account
+  are ready and build from the v0.4.0 tarball; waiting on AUR account
   registration, which is temporarily closed. Once an account with an SSH key
   exists: clone `ssh://aur@aur.archlinux.org/gist-mail.git`, copy both files
   in, commit and push. For later releases: `bin/bump-version X.Y.Z`, tag, then

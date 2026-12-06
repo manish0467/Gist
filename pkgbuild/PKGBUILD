@@ -1,6 +1,6 @@
 # Maintainer: Manish <manish0467 at users dot noreply dot github dot com>
 pkgname=gist-mail
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Native fast AI-augmented email client for Omarchy and Arch Linux'
 arch=('x86_64' 'aarch64')
@@ -18,7 +18,7 @@ optdepends=(
   'ollama: local, private AI summaries and drafts'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('e14546272e62b09ad25c9381d7ed80204108d136a9c655a9e1d8cda04b257921')
+sha256sums=('SKIP')
 
 _srcdir="Gist-$pkgver"
 

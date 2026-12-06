@@ -5,7 +5,7 @@ TARGET = gist-mail
 TEMPLATE = app
 
 # Release version (bin/bump-version keeps Cargo.toml and PKGBUILD in step).
-VERSION = 0.3.0
+VERSION = 0.4.0
 DEFINES += GIST_VERSION=\\\"$$VERSION\\\"
 
 INCLUDEPATH += core/include
