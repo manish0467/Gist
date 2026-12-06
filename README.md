@@ -37,7 +37,15 @@ changes you make offline are queued and pushed on the next sync.
 
 ## Install
 
-From the AUR: `yay -S gist-mail` (or any AUR helper). Run it as `gist-mail`.
+Not on the AUR yet (see [Roadmap](#roadmap)). Until then, build and install
+the package from a checkout:
+
+```sh
+git clone https://github.com/manish0467/Gist.git && cd Gist
+bin/install   # builds, runs the tests, installs gist-mail with pacman
+```
+
+Run it as `gist-mail`.
 
 ## Build, test, install
 
@@ -119,6 +127,22 @@ pkgbuild/        Arch packaging
 
 Data lives in `~/.local/share/gist/gist.db`. Set `GIST_DATA_DIR` to use
 another directory.
+
+## Roadmap
+
+- **Publish to the AUR** as `gist-mail`. `pkgbuild/PKGBUILD` and `.SRCINFO`
+  are ready and build cleanly from the v0.2.1 tarball; waiting on AUR account
+  registration, which is temporarily closed. Once an account with an SSH key
+  exists: clone `ssh://aur@aur.archlinux.org/gist-mail.git`, copy both files
+  in, commit and push. For later releases: `bin/bump-version X.Y.Z`, tag, then
+  `updpkgsums` and regenerate `.SRCINFO`.
+- **Test against live servers**: IMAP sync and IDLE, SMTP, and OAuth for
+  Gmail and Microsoft 365 are covered by unit tests only so far.
+- **Remote images**: confirm the rich text view loads them once allowed;
+  if not, download them in the background like inline images.
+- **Conversations**: group the message list into threads.
+- **Translations**: Danish strings for the features added in 0.2.
+- **`mailto:` handler**: register Gist as the system mail app.
 
 ## License
 
