@@ -21,6 +21,6 @@ pkgbase = gist-mail
 	optdepends = ollama: local, private AI summaries and drafts
 	options = !lto
 	source = gist-mail-0.2.1.tar.gz::https://github.com/manish0467/Gist/archive/refs/tags/v0.2.1.tar.gz
-	sha256sums = SKIP
+	sha256sums = 0295f23558bb7f07b77d1182f45fecbee274b80f3fb6e97f7cefdc1184885ba8
 
 pkgname = gist-mail
