@@ -1,0 +1,11 @@
+// Gist website: static files served by Cloudflare Workers (no Worker code).
+// Deploy from this folder with: npx wrangler deploy
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "gist-mail",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./public",
+    "not_found_handling": "404-page"
+  }
+}

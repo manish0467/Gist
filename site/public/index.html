@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gist: a native, keyboard-first mail client for Arch and Omarchy</title>
+  <meta name="description" content="Gist is a native email client for Arch Linux and Omarchy. IMAP sync, real-time mail, safe HTML, attachments, and an AI summary of any email when you press Space.">
+  <meta name="theme-color" content="#14161C">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <meta property="og:title" content="Gist">
+  <meta property="og:description" content="The gist of every email, one keystroke away. A native mail client for Arch and Omarchy.">
+  <meta property="og:image" content="https://gist-mail.gettarane.workers.dev/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="preload" href="/fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/shots/inbox.webp" as="image">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="bar">
+    <a class="brand" href="/" aria-label="Gist home">
+      <img src="/icon.svg" alt="" width="30" height="30">
+      <span>Gist</span>
+    </a>
+    <nav class="nav" aria-label="Sections">
+      <a href="#gist">The gist</a>
+      <a href="#features">Features</a>
+      <a href="#keyboard">Keyboard</a>
+      <a href="#privacy">Privacy</a>
+      <a class="nav-cta" href="#install">Install</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">The gist of every email, one keystroke away.</h1>
+        <p class="lede">Gist is a native mail client for Arch Linux and Omarchy. It syncs your accounts,
+          keeps your mail on your machine, and when a message runs long, <kbd>Space</kbd> gives you the
+          short version.</p>
+        <div class="actions">
+          <a class="button primary" href="#install">Install on Arch</a>
+          <a class="button" href="https://github.com/manish0467/Gist">Source on GitHub</a>
+        </div>
+        <p class="meta">Version 0.2.1. Free and open source under the MIT licence.</p>
+      </div>
+
+      <!-- A Hyprland-style workspace: Gist tiled next to a terminal. -->
+      <div class="workspace" aria-label="Gist running on an Omarchy desktop">
+        <div class="waybar" aria-hidden="true">
+          <span class="ws"><b>1</b><i>2</i><i>3</i></span>
+          <span class="clock">Sunday 18:05</span>
+          <span class="tray">wifi 82%</span>
+        </div>
+        <div class="tiles">
+          <div class="tile term" aria-hidden="true">
+            <pre><span class="p">~</span> gist-mail &amp;
+<span class="p">~</span> ollama list
+NAME            SIZE
+llama3.2:latest 2.0 GB
+<span class="p">~</span> <span class="cursor"></span></pre>
+          </div>
+          <figure class="tile app">
+            <img src="/shots/inbox.webp" width="2400" height="1500"
+              alt="Gist showing an email from Mira about a launch plan, with an AI summary and a drafted reply in the side panel">
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- The one interactive moment: a long email condensed to what matters. -->
+    <section class="gist" id="gist" aria-labelledby="gist-title">
+      <div class="section-head">
+        <h2 id="gist-title">Long email? Press Space.</h2>
+        <p>Gist reads the message and gives you the lines that matter: what's being asked, by when,
+          and what you need to do. Select a point to see where it came from.</p>
+      </div>
+
+      <div class="demo" data-state="idle">
+        <article class="letter" aria-label="Example email">
+          <header>
+            <p class="from"><b>Mira Okafor</b> <span>mira@northwind.example</span></p>
+            <p class="subject">Launch plan for 1.0: three decisions by Thursday</p>
+          </header>
+          <p>Hi Sam,</p>
+          <p>Thanks for pushing the beta out last week. The feedback is in, and before we lock the 1.0 plan
+            <mark data-n="1">I need three decisions from you by Thursday.</mark></p>
+          <p>1. Launch date. <mark data-n="2">I'd like 14 January.</mark> Marketing can't do the 7th because of the
+            conference, and the 21st collides with the pricing change on the store.</p>
+          <p>2. Plan names. <mark data-n="3">The beta group found "Solo / Team / Org" clearer</mark> than the metal
+            names, so I'd switch unless you feel strongly.</p>
+          <p>3. Release post. Either you write it, or <mark data-n="3">Jonas drafts and you edit.</mark> Jonas has
+            offered, but he's also on the docs.</p>
+          <p>On the beta itself: <mark data-n="4">sync held up well</mark> (no data loss reports, two slow first syncs
+            on very large mailboxes). Onboarding is the weak spot; <mark data-n="4">five of the twelve testers got
+            stuck adding a second account.</mark></p>
+          <p>If it's easier, just reply with your pick for each and I'll take it from there.</p>
+          <p>Thanks,<br>Mira</p>
+        </article>
+
+        <div class="summary">
+          <button class="trigger" type="button" aria-controls="points">
+            <kbd class="cap wide">Space</kbd>
+            <span class="trigger-text">Get the gist</span>
+          </button>
+          <ol class="points" id="points" aria-live="polite">
+            <li data-n="1">Mira needs three decisions from you by Thursday.</li>
+            <li data-n="2">Launch date: she proposes 14 January.</li>
+            <li data-n="3">Plan names "Solo / Team / Org", and Jonas can draft the release post.</li>
+            <li data-n="4">The beta synced well; adding a second account confused 5 of 12 testers.</li>
+          </ol>
+          <p class="aside">Summaries come from the AI you choose. With Ollama, the email never leaves your computer.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="features" id="features" aria-labelledby="features-title">
+      <div class="section-head">
+        <h2 id="features-title">Everything you open mail for.</h2>
+        <p>A Qt interface over a Rust core, with no browser engine inside. Your mail is kept on your machine, so it opens without waiting for the server.</p>
+      </div>
+
+      <div class="feature">
+        <figure class="shot"><img src="/shots/html.webp" width="1100" height="1159" loading="lazy"
+          alt="A newsletter rendered on a white card, with a banner saying remote images are blocked"></figure>
+        <div class="feature-text">
+          <h3>Newsletters look right. Trackers stay out.</h3>
+          <p>HTML mail is cleaned before it's shown: no scripts, no forms, no hidden styles. Images from the
+            web are held back until you load them, because most of them are there to report that you opened
+            the email. Trust a sender once and their images always load.</p>
+          <p><kbd>V</kbd> switches any message to plain text.</p>
+        </div>
+      </div>
+
+      <div class="feature flip">
+        <figure class="shot"><img src="/shots/forward.webp" width="1100" height="917" loading="lazy"
+          alt="The Forward window with the original invoice PDF already attached"></figure>
+        <div class="feature-text">
+          <h3>Attachments that just open.</h3>
+          <p>Click a file to open it in its usual app, or save it anywhere. Drag files into a message to
+            attach them. Forwarding brings the original attachments along.</p>
+        </div>
+      </div>
+
+      <dl class="more">
+        <div><dt>One inbox for every account</dt><dd>Gmail, Microsoft 365, Fastmail, iCloud, Yahoo or any IMAP server, side by side.</dd></div>
+        <div><dt>New mail as it arrives</dt><dd>Gist keeps a live connection open, and checks every few minutes on servers that don't support one.</dd></div>
+        <div><dt>Sign in with Google or Microsoft</dt><dd>Use the browser sign-in, or an app password if you prefer.</dd></div>
+        <div><dt>Works offline</dt><dd>Read, star, archive and delete without a connection. Changes are sent when you're back.</dd></div>
+        <div><dt>Notifications you choose</dt><dd>For all new mail, only important mail, or none.</dd></div>
+        <div><dt>Your theme, live</dt><dd>Gist follows your Omarchy accent colour and corner rounding as you switch themes.</dd></div>
+      </dl>
+    </section>
+
+    <section class="keyboard" id="keyboard" aria-labelledby="keyboard-title">
+      <div class="section-head">
+        <h2 id="keyboard-title">Hands stay on the keys.</h2>
+        <p>Every action has a single key. Try them here: press a key to see what it does.</p>
+      </div>
+
+      <div class="board" aria-hidden="true">
+        <div class="row" data-row="0"></div>
+        <div class="row" data-row="1"></div>
+        <div class="row" data-row="2"></div>
+        <div class="row" data-row="3"></div>
+        <div class="row" data-row="4"></div>
+      </div>
+      <p class="readout" id="readout" aria-live="polite">Press a key, or tap one.</p>
+
+      <dl class="combos">
+        <div><dt><kbd>G</kbd> then <kbd>I</kbd> <kbd>S</kbd> <kbd>T</kbd> <kbd>A</kbd> <kbd>D</kbd></dt><dd>Go to Inbox, Starred, Sent, Archive or Trash</dd></div>
+        <div><dt><kbd>Ctrl</kbd> <kbd>R</kbd></dt><dd>Sync now</dd></div>
+        <div><dt><kbd>Ctrl</kbd> <kbd>Enter</kbd></dt><dd>Send</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd>All shortcuts</dd></div>
+      </dl>
+    </section>
+
+    <section class="privacy" id="privacy" aria-labelledby="privacy-title">
+      <div class="envelope">
+        <h2 id="privacy-title">Your mail travels between you and your mail server. Nowhere else.</h2>
+        <div class="route" aria-hidden="true">
+          <div class="stop">
+            <b>Your computer</b>
+            <span>Gist, your mail and its attachments</span>
+            <span>Passwords in your keyring</span>
+          </div>
+          <div class="wire"><i></i></div>
+          <div class="stop">
+            <b>Your mail server</b>
+            <span>Gmail, Fastmail, your own</span>
+          </div>
+        </div>
+        <ul class="promises">
+          <li><b>There is no Gist server.</b> No account to create, nothing synced through us, no analytics.</li>
+          <li><b>AI only when you ask.</b> Pressing Space sends that one email to the AI you picked.
+            Choose Ollama and it stays on your computer.</li>
+          <li><b>Secrets stay in your keyring.</b> Passwords, sign-in tokens and API keys go to
+            GNOME Keyring, KWallet or KeePassXC, never into Gist's own files.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="install" id="install" aria-labelledby="install-title">
+      <div class="section-head">
+        <h2 id="install-title">Install in three steps.</h2>
+        <p>Gist is built for Arch Linux and Omarchy. An AUR package named <code>gist-mail</code> is on the
+          way; until then it builds from source in a few minutes.</p>
+      </div>
+      <ol class="steps">
+        <li>
+          <h3>Build and install</h3>
+          <p>This builds a package, runs the tests and installs it with pacman.</p>
+          <div class="cmd"><code id="cmd-install">git clone https://github.com/manish0467/Gist.git
+cd Gist && bin/install</code><button type="button" class="copy" data-copy="cmd-install">Copy</button></div>
+          <p class="hint">Needs <code>rust</code> and <code>qt6-declarative</code>. Run it as <code>gist-mail</code>.</p>
+        </li>
+        <li>
+          <h3>Add your account</h3>
+          <p>Pick your provider and sign in through your browser, or use an app password. Gist fills in the
+            server settings for the common ones.</p>
+        </li>
+        <li>
+          <h3>Choose your AI</h3>
+          <p>For summaries that stay on your computer, install Ollama and pull a model:</p>
+          <div class="cmd"><code id="cmd-ollama">sudo pacman -S ollama
+ollama pull llama3.2</code><button type="button" class="copy" data-copy="cmd-ollama">Copy</button></div>
+          <p class="hint">Or add a key for Claude, OpenAI or Gemini in Settings, under AI.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="faq" aria-labelledby="faq-title">
+      <h2 id="faq-title">Questions</h2>
+      <dl>
+        <div>
+          <dt>Does it need Omarchy?</dt>
+          <dd>No. It runs on any Arch Linux desktop with a keyring. On Omarchy it also picks up your theme's colours.</dd>
+        </div>
+        <div>
+          <dt>Does the AI read all my mail?</dt>
+          <dd>No. It only sees the email you ask about, when you ask. Nothing is summarised in the background.</dd>
+        </div>
+        <div>
+          <dt>What does browser sign-in need?</dt>
+          <dd>Google and Microsoft require each app to be registered. For now you register Gist yourself and paste
+            the client ID into Settings; the README walks through it. App passwords work without this.</dd>
+        </div>
+        <div>
+          <dt>Is this GitHub Gist?</dt>
+          <dd>No. Gist the mail client isn't related to GitHub's Gist service, which is why the package and command
+            are called <code>gist-mail</code>.</dd>
+        </div>
+      </dl>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p>Gist is free software under the MIT licence. <a href="https://github.com/manish0467/Gist">Source, issues and changelog on GitHub.</a></p>
+  </footer>
+
+  <script src="/main.js" defer></script>
+</body>
+</html>

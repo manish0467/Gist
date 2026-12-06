@@ -1,6 +1,13 @@
 build/
-pkgbuild/pkg/
-pkgbuild/src/
-*.pkg.tar.*
 .qmake.stash
 core/target/
+
+# makepkg leftovers in pkgbuild/
+pkgbuild/pkg/
+pkgbuild/src/
+pkgbuild/*.tar.gz
+*.pkg.tar.*
+
+# Cloudflare wrangler cache
+.wrangler/
+node_modules/
