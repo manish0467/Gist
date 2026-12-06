@@ -69,8 +69,40 @@ pub fn sanitize(html: &str, allow_remote: bool, cid_files: HashMap<String, Strin
             }
         });
 
-    let html = b.clean(html).to_string();
+    let html = drop_sourceless_images(&b.clean(html).to_string());
     Rendered { html, has_remote: blocked.load(Ordering::Relaxed) }
+}
+
+/// Removes `<img>` tags whose source was blocked: Qt would draw a large
+/// broken-image placeholder in their place.
+fn drop_sourceless_images(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<img") {
+        out.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        // Find the closing '>' outside quoted attribute values.
+        let mut quote = None;
+        let mut end = tag.len();
+        for (i, c) in tag.char_indices().skip(4) {
+            match (quote, c) {
+                (None, '"') | (None, '\'') => quote = Some(c),
+                (Some(q), c) if c == q => quote = None,
+                (None, '>') => {
+                    end = i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let element = &tag[..end];
+        if element.contains(" src=") {
+            out.push_str(element);
+        }
+        rest = &tag[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Makes a name safe to use as a file name in a directory we control.
@@ -114,6 +146,7 @@ mod tests {
         assert!(!r.html.contains("color:red"), "style sheets are dropped");
         assert!(!r.html.contains("javascript:"));
         assert!(!r.html.contains("track.example"));
+        assert_eq!(r.html.matches("<img").count(), 1, "blocked images are removed, not left empty");
         assert!(r.html.contains(r#"src="file:///cache/logo.png""#));
         assert!(r.html.contains(r#"href="https://shop.example/o/1""#));
         assert!(r.has_remote);
@@ -135,6 +168,16 @@ mod tests {
         assert!(r.has_remote);
         let keep = sanitize(r##"<table><tr><td style="color:#333;padding:4px" bgcolor="#fff">x</td></tr></table>"##, false, HashMap::new());
         assert!(keep.html.contains("padding:4px"));
+    }
+
+    #[test]
+    fn removes_only_images_without_source() {
+        let r = sanitize(
+            r#"<p>a<img alt="x > y" src="https://t.example/p.gif" width="560">b<img src="data:image/png;base64,AA" alt="ok">c</p>"#,
+            false,
+            HashMap::new(),
+        );
+        assert_eq!(r.html, r#"<p>ab<img src="data:image/png;base64,AA" alt="ok">c</p>"#);
     }
 
     #[test]

@@ -522,7 +522,9 @@ ApplicationWindow {
                                 onClicked: backend.toggleStarCurrent()
                             }
                             ToolButton {
-                                text: backend.aiDrawerOpen ? qsTr("Hide AI ❯") : qsTr("AI ❮")
+                                text: backend.aiDrawerOpen ? qsTr("Hide AI") : qsTr("✨ AI")
+                                ToolTip.visible: hovered
+                                ToolTip.text: qsTr("AI assistant (Space)")
                                 onClicked: backend.aiDrawerOpen = !backend.aiDrawerOpen
                             }
                         }
@@ -812,12 +814,13 @@ ApplicationWindow {
                                             }
                                         }
                                         ScrollView {
+                                            id: summaryScroll
                                             Layout.fillWidth: true
                                             Layout.fillHeight: true
                                             clip: true
                                             TextEdit {
                                                 id: summaryText
-                                                width: parent.width
+                                                width: summaryScroll.availableWidth
                                                 text: backend.aiSummary || (backend.isAiBusy ? qsTr("Reading…") : qsTr("Press Space to get the gist of this email."))
                                                 font.pixelSize: 12
                                                 color: "#ffffff"
@@ -844,12 +847,15 @@ ApplicationWindow {
                                     Layout.fillHeight: true
                                     TextArea {
                                         id: draftArea
-                                        placeholderText: qsTr("AI reply drafts appear here. Edit freely, then open in the composer.")
+                                        // Material floats a placeholder over text set from outside; show it only while empty.
+                                        placeholderText: text.length > 0 ? "" : qsTr("AI reply drafts appear here. Edit freely, then open in the composer.")
                                         text: backend.aiDraft
                                         font.pixelSize: 12
                                         wrapMode: Text.Wrap
                                         color: "#ffffff"
                                         selectByMouse: true
+                                        topInset: 0; bottomInset: 0
+                                        padding: 12; topPadding: 12; bottomPadding: 12; leftPadding: 12; rightPadding: 12
                                         background: Rectangle { radius: 6; color: "#20222a" }
                                         onTextChanged: if (activeFocus) backend.aiDraft = text
                                     }
@@ -891,6 +897,7 @@ ApplicationWindow {
     Dialog {
         id: composeDialog
         Material.background: win.dialogColor
+        Overlay.modal: Rectangle { color: "#b3000000" }
         background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
         anchors.centerIn: parent
         width: Math.min(win.width - 80, 760)
@@ -1132,6 +1139,7 @@ ApplicationWindow {
     Dialog {
         id: accountDialog
         Material.background: win.dialogColor
+        Overlay.modal: Rectangle { color: "#b3000000" }
         background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
         anchors.centerIn: parent
         width: 480
@@ -1271,6 +1279,7 @@ ApplicationWindow {
     Dialog {
         id: settingsDialog
         Material.background: win.dialogColor
+        Overlay.modal: Rectangle { color: "#b3000000" }
         background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
         anchors.centerIn: parent
         width: Math.min(win.width - 80, 560)
@@ -1456,6 +1465,7 @@ ApplicationWindow {
     Dialog {
         id: confirmRemove
         Material.background: win.dialogColor
+        Overlay.modal: Rectangle { color: "#b3000000" }
         background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
         anchors.centerIn: parent
         modal: true
@@ -1476,6 +1486,7 @@ ApplicationWindow {
     Dialog {
         id: helpDialog
         Material.background: win.dialogColor
+        Overlay.modal: Rectangle { color: "#b3000000" }
         background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
         anchors.centerIn: parent
         width: 520
