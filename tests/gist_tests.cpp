@@ -48,6 +48,17 @@ class GistTests : public QObject {
         add("m2", "inbox", 2, "Bob <bob@example.com>", "Ada <ada@example.com>", "Lunch plans", 3000, true);
         add("m3", "inbox", 3, "Eve <eve@example.com>", "Ada <ada@example.com>", "Re: Invoice", 2000, true);
         add("m4", "archive", 4, "Zed <zed@example.com>", "Ada <ada@example.com>", "Archived thing", 500, false);
+        // An HTML message with a tracking pixel and a PDF attachment.
+        q.prepare("INSERT INTO messages (id, account_id, remote_uid, message_id, sender_name, sender_email, to_addrs, "
+                  "subject, snippet, body, body_html, has_attachments, date, date_ts, folder, is_unread, is_starred) "
+                  "VALUES ('rich', 'a', 9, '<rich@x>', 'Shop', 'news@shop.example', 'ada@example.com', 'Receipt', "
+                  "'Thanks', 'Thanks for your order.', ?, 1, '1970-01-01T00:16:40Z', 1000, 'archive', 0, 0)");
+        q.addBindValue(QString("<p onclick=\"x()\">Thanks for <b>your order</b></p><script>alert(1)</script>"
+                               "<img src=\"https://track.example/p.gif\"><a href=\"https://shop.example\">View</a>"));
+        QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
+        QVERIFY(q.exec("INSERT INTO attachments (message_id, idx, filename, mime, size, content_id, inline) "
+                       "VALUES ('rich', 0, 'receipt.pdf', 'application/pdf', 2048, '', 0), "
+                       "('rich', 1, 'logo.png', 'image/png', 10, 'logo@x', 1)"));
         db.close();
         db = QSqlDatabase();
         QSqlDatabase::removeDatabase("seed");
@@ -137,7 +148,7 @@ private slots:
         QCOMPARE(backend.currentThread().value("id").toString(), QString("m3"));
 
         backend.selectFolder("archive");
-        QCOMPARE(backend.threads().size(), 2);
+        QCOMPARE(backend.threads().size(), 3);
         backend.selectFolder("starred");
         QCOMPARE(backend.threads().size(), 1);
 
@@ -235,6 +246,58 @@ private slots:
         backend.generateReply("brief");
         QTRY_VERIFY_WITH_TIMEOUT(!backend.aiError().isEmpty(), 5000);
         QVERIFY(backend.aiError().contains("Ollama"));
+    }
+
+    void testHtmlIsSanitizedAndAttachmentsListed() {
+        seed();
+        Backend backend(m_dir->path());
+        backend.selectFolder("archive");
+        const auto list = backend.threads();
+        QVERIFY(list[0].toMap().value("hasAttachments").toBool());
+        QVERIFY(list[0].toMap().value("body").toString().isEmpty()); // lists stay light
+        backend.selectThread(0);
+        auto t = backend.currentThread();
+        QCOMPARE(t.value("id").toString(), QString("rich"));
+        const QString html = t.value("html").toString();
+        QVERIFY(html.contains("your order"));
+        QVERIFY(!html.contains("script") && !html.contains("onclick") && !html.contains("track.example"));
+        QVERIFY(t.value("hasRemote").toBool());
+        QCOMPARE(t.value("body").toString(), QString("Thanks for your order."));
+        const auto atts = t.value("attachments").toList();
+        QCOMPARE(atts.size(), 1); // the inline logo is not listed
+        QCOMPARE(atts[0].toMap().value("filename").toString(), QString("receipt.pdf"));
+        QVERIFY(!atts[0].toMap().value("sizeLabel").toString().isEmpty());
+
+        backend.loadRemoteImages();
+        QVERIFY(backend.currentThread().value("html").toString().contains("track.example"));
+        backend.selectFolder("inbox");
+        backend.selectFolder("archive"); // reopening blocks again until trusted
+        QVERIFY(!backend.currentThread().value("html").toString().contains("track.example"));
+        backend.trustSenderImages();
+        QVERIFY(backend.currentThread().value("remoteAllowed").toBool());
+
+        const auto fwd = backend.forwardContext();
+        QCOMPARE(fwd.value("subject").toString(), QString("Fwd: Receipt"));
+        QVERIFY(fwd.value("quote").toString().contains("Thanks for your order."));
+        QCOMPARE(fwd.value("forward").toList().size(), 1);
+        QCOMPARE(fwd.value("forward").toList()[0].toMap().value("index").toInt(), 0);
+    }
+
+    void testParseMailto() {
+        const auto m = Backend::parseMailto("mailto:bob@example.com?cc=c%40x.io&subject=Hello%20there&body=Line%201");
+        QCOMPARE(m.value("to").toString(), QString("bob@example.com"));
+        QCOMPARE(m.value("cc").toString(), QString("c@x.io"));
+        QCOMPARE(m.value("subject").toString(), QString("Hello there"));
+        QCOMPARE(m.value("body").toString(), QString("Line 1"));
+    }
+
+    void testSendRejectsMissingAttachment() {
+        seed();
+        Backend backend(m_dir->path());
+        const QString err = backend.sendMail({{"accountId", "a"}, {"to", "b@x.io"}, {"subject", "x"}, {"body", "y"},
+                                              {"files", QVariantList{"file:///nonexistent/thing.pdf"}}});
+        QVERIFY2(err.contains("not found"), qPrintable(err));
+        QVERIFY(!backend.isSending());
     }
 
     void testDateLabel() {

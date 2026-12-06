@@ -5,11 +5,14 @@ use crate::ai;
 use crate::imap::{self as imapc, OpOutcome};
 use crate::models::{Account, AuthKind, Message};
 use crate::oauth;
+use crate::parse;
+use crate::render;
 use crate::secrets;
-use crate::smtp::{self, Outgoing};
+use crate::smtp::{self, OutAttachment, Outgoing};
 use crate::storage::Storage;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -30,6 +33,8 @@ struct Worker {
 
 pub struct Engine {
     pub storage: Arc<Storage>,
+    /// Holds the database and the cache of extracted attachments.
+    data_dir: PathBuf,
     emit: Mutex<Option<Emit>>,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
     shutdown: AtomicBool,
@@ -47,8 +52,14 @@ impl Engine {
             // user is asked for the password again on the next sync.
             let _ = secrets::set(&secrets::password_key(&id), &pw);
         }
+        let data_dir = Path::new(db_path)
+            .parent()
+            .filter(|p| db_path != ":memory:" && !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("gist-{}", std::process::id())));
         Ok(Arc::new(Engine {
             storage: Arc::new(storage),
+            data_dir,
             emit: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
@@ -114,6 +125,33 @@ impl Engine {
                     .map_err(|e| e.to_string())?;
                 Ok(serde_json::to_value(list).unwrap())
             }
+            "get_message" => self.message_detail(&s(p, "id"), p.get("allow_remote").and_then(Value::as_bool).unwrap_or(false)),
+            "trust_sender_images" => {
+                let email = s(p, "email").to_lowercase();
+                if !email.contains('@') {
+                    return Err("Invalid sender".into());
+                }
+                let mut list = self.trusted_senders();
+                if !list.contains(&email) {
+                    list.push(email);
+                }
+                self.storage.set_setting("images.trusted_senders", &list.join("\n")).map_err(|e| e.to_string())?;
+                Ok(Value::Null)
+            }
+            "attachment" => {
+                let me = Arc::clone(self);
+                let p = p.clone();
+                thread::spawn(move || {
+                    let request_id = s(&p, "request_id");
+                    let action = s(&p, "action");
+                    match me.export_attachment(&p) {
+                        Ok(path) => me.emit(json!({"event": "attachment_ready", "request_id": request_id,
+                                                    "action": action, "path": path.to_string_lossy()})),
+                        Err(e) => me.emit(json!({"event": "attachment_error", "request_id": request_id, "error": e})),
+                    }
+                });
+                Ok(Value::Null)
+            }
             "counts" => {
                 let (unread, starred) = self.storage.counts().map_err(|e| e.to_string())?;
                 Ok(json!({"inbox_unread": unread, "starred": starred}))
@@ -153,7 +191,8 @@ impl Engine {
                 let out: Outgoing = serde_json::from_value(p.clone()).map_err(|e| format!("Bad send request: {}", e))?;
                 let account = self.account(&out.account_id)?;
                 // Validate synchronously so the composer can show mistakes immediately.
-                smtp::build(&account, &out)?;
+                smtp::build(&account, &out, &[])?;
+                self.check_attachments(&out)?;
                 let me = Arc::clone(self);
                 let request_id = s(p, "request_id");
                 thread::spawn(move || match me.send_now(&account, &out) {
@@ -498,7 +537,8 @@ impl Engine {
     // ------------------------------------------------------------------ send
 
     fn send_now(&self, account: &Account, out: &Outgoing) -> Result<(), String> {
-        let (mime, message_id) = smtp::build(account, out)?;
+        let files = self.load_attachments(out)?;
+        let (mime, message_id) = smtp::build(account, out, &files)?;
         let cred = oauth::credential(&self.storage, account)?;
         smtp::send(account, &cred, &mime)?;
 
@@ -526,29 +566,197 @@ impl Engine {
             }
         }
 
-        let now = chrono::Utc::now();
-        let local = Message {
-            id: format!("{}:local:{}", account.id, message_id.trim_matches(|c| c == '<' || c == '>')),
-            account_id: account.id.clone(),
-            remote_uid: 0,
-            message_id,
-            in_reply_to: out.in_reply_to.clone(),
-            references: out.references.clone(),
-            sender_name: account.name.clone(),
-            sender_email: account.email.clone(),
-            to_addrs: out.to.clone(),
-            cc_addrs: out.cc.clone(),
-            subject: out.subject.clone(),
-            snippet: imapc::make_snippet(&out.body),
-            body: out.body.clone(),
-            date: now.to_rfc3339(),
-            date_ts: now.timestamp(),
-            folder: "sent".into(),
-            is_unread: false,
-            ..Default::default()
-        };
-        let _ = self.storage.insert_local(&local);
+        // Keep a local copy (with its attachments) until the Sent folder syncs.
+        if let Some(parsed) = parse::parse_message(&raw, account, "sent", 0, 0, chrono::Utc::now().timestamp()) {
+            let mut local = parsed.message;
+            local.id = format!("{}:local:{}", account.id, message_id.trim_matches(|c| c == '<' || c == '>'));
+            local.is_unread = false;
+            let _ = self.storage.insert_local(&local, &parsed.attachments, Some(&raw));
+        }
         Ok(())
+    }
+
+    // ----------------------------------------------------- reading/attachments
+
+    fn trusted_senders(&self) -> Vec<String> {
+        self.storage
+            .get_setting("images.trusted_senders")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    fn cache_dir(&self, message_id: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(message_id.as_bytes());
+        let hex: String = hash.iter().take(10).map(|b| format!("{:02x}", b)).collect();
+        self.data_dir.join("cache").join(hex)
+    }
+
+    /// The raw source of a message, from the local store or the server.
+    fn ensure_raw(&self, msg: &Message) -> Result<Vec<u8>, String> {
+        if let Some(raw) = self.storage.raw(&msg.id).map_err(|e| e.to_string())? {
+            return Ok(raw);
+        }
+        if msg.remote_uid == 0 {
+            return Err("This message has not been synced from the server yet. Try again after the next sync.".into());
+        }
+        let account = self.account(&msg.account_id)?;
+        let cred = oauth::credential(&self.storage, &account)?;
+        let mut session = imapc::connect(&account, &cred)?;
+        let caps = imapc::capabilities(&mut session);
+        let folders = imapc::discover_folders(&mut session, caps.gmail)?;
+        let remote = folders.get(&msg.folder).cloned().ok_or("Folder not found on server")?;
+        let raw = imapc::fetch_raw(&mut session, &remote, msg.remote_uid);
+        let _ = session.logout();
+        let raw = raw?;
+        let _ = self.storage.set_raw(&msg.id, &raw);
+        Ok(raw)
+    }
+
+    /// Writes inline images to the cache and maps their Content-IDs to file URLs.
+    /// Works only from the local store: opening a message never blocks on the network.
+    fn inline_images(&self, msg: &Message) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        if !msg.body_html.to_ascii_lowercase().contains("cid:") {
+            return map;
+        }
+        let Ok(Some(raw)) = self.storage.raw(&msg.id) else { return map };
+        let Ok(atts) = self.storage.attachments(&msg.id) else { return map };
+        let dir = self.cache_dir(&msg.id);
+        for a in atts.iter().filter(|a| !a.content_id.is_empty() && a.mime.starts_with("image/")) {
+            let path = dir.join(format!("inline-{}", a.idx));
+            if !path.exists() {
+                let Some(bytes) = parse::attachment_bytes(&raw, a.idx) else { continue };
+                if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, bytes)).is_err() {
+                    continue;
+                }
+            }
+            if let Ok(url) = url::Url::from_file_path(&path) {
+                map.insert(a.content_id.clone(), url.to_string());
+            }
+        }
+        map
+    }
+
+    fn message_detail(&self, id: &str, allow_remote: bool) -> Result<Value, String> {
+        let msg = self.message(id)?;
+        let trusted = self.trusted_senders().contains(&msg.sender_email.to_lowercase());
+        let allow = allow_remote || trusted;
+        let (html, has_remote) = if msg.body_html.trim().is_empty() {
+            (String::new(), false)
+        } else {
+            let r = render::sanitize(&msg.body_html, allow, self.inline_images(&msg));
+            (r.html, r.has_remote)
+        };
+        let attachments: Vec<Value> = self
+            .storage
+            .attachments(id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|a| !a.inline)
+            .map(|a| json!({"index": a.idx, "filename": a.filename, "mime": a.mime, "size": a.size}))
+            .collect();
+        Ok(json!({
+            "id": msg.id,
+            "body": msg.body,
+            "html": html,
+            "has_remote": has_remote,
+            "remote_allowed": allow,
+            "sender_trusted": trusted,
+            "attachments": attachments,
+        }))
+    }
+
+    /// Writes an attachment to `path` ("save") or to the cache ("open").
+    fn export_attachment(&self, p: &Value) -> Result<PathBuf, String> {
+        let msg = self.message(&s(p, "message_id"))?;
+        let index = p.get("index").and_then(Value::as_u64).ok_or("Missing attachment index")? as u32;
+        let meta = self
+            .storage
+            .attachments(&msg.id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.idx == index)
+            .ok_or("Attachment not found")?;
+        let raw = self.ensure_raw(&msg)?;
+        let bytes = parse::attachment_bytes(&raw, index).ok_or("Could not decode the attachment")?;
+        let target = match s(p, "action").as_str() {
+            "save" => {
+                let path = PathBuf::from(s(p, "path"));
+                if path.as_os_str().is_empty() {
+                    return Err("No destination chosen".into());
+                }
+                path
+            }
+            _ => {
+                let dir = self.cache_dir(&msg.id).join(format!("open-{}", index));
+                std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create cache: {}", e))?;
+                dir.join(render::safe_filename(&meta.filename))
+            }
+        };
+        std::fs::write(&target, bytes).map_err(|e| format!("Could not write {}: {}", target.display(), e))?;
+        Ok(target)
+    }
+
+    /// Cheap checks before a send is accepted: files exist and fit.
+    fn check_attachments(&self, out: &Outgoing) -> Result<(), String> {
+        let mut total = 0u64;
+        for path in &out.attachments {
+            let meta = std::fs::metadata(path).map_err(|_| format!("Attachment not found: {}", path))?;
+            if !meta.is_file() {
+                return Err(format!("Not a file: {}", path));
+            }
+            total += meta.len();
+        }
+        for f in &out.forward {
+            let att = self
+                .storage
+                .attachments(&f.message_id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|a| a.idx == f.index)
+                .ok_or("A forwarded attachment is no longer available")?;
+            total += att.size;
+        }
+        if total > smtp::MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "Attachments total {:.1} MB; most mail servers reject more than 25 MB.",
+                total as f64 / 1_048_576.0
+            ));
+        }
+        Ok(())
+    }
+
+    fn load_attachments(&self, out: &Outgoing) -> Result<Vec<OutAttachment>, String> {
+        let mut files = Vec::new();
+        for path in &out.attachments {
+            let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {}", path, e))?;
+            let filename = Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "attachment".into());
+            let mime = mime_guess::from_path(path).first_or_octet_stream().essence_str().to_string();
+            files.push(OutAttachment { filename, mime, bytes });
+        }
+        for f in &out.forward {
+            let msg = self.message(&f.message_id)?;
+            let meta = self
+                .storage
+                .attachments(&msg.id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|a| a.idx == f.index)
+                .ok_or("A forwarded attachment is no longer available")?;
+            let raw = self.ensure_raw(&msg)?;
+            let bytes = parse::attachment_bytes(&raw, f.index).ok_or("Could not decode a forwarded attachment")?;
+            files.push(OutAttachment { filename: meta.filename, mime: meta.mime, bytes });
+        }
+        Ok(files)
     }
 
     // -------------------------------------------------------------------- AI
@@ -647,7 +855,7 @@ mod tests {
             .unwrap();
         let m = Message { id: "m1".into(), account_id: "a".into(), remote_uid: 5, folder: "inbox".into(),
                           is_unread: true, message_id: "<m1@x>".into(), ..Default::default() };
-        e.storage.insert_local(&m).unwrap();
+        e.storage.insert_local(&m, &[], None).unwrap();
 
         e.call("set_read", &json!({"id": "m1", "read": true})).unwrap();
         e.call("set_starred", &json!({"id": "m1", "starred": true})).unwrap();
@@ -669,6 +877,49 @@ mod tests {
         e.storage.move_local("m1", "trash").unwrap();
         e.call("delete", &json!({"id": "m1"})).unwrap();
         assert!(e.storage.get_message("m1").unwrap().is_none());
+    }
+
+    #[test]
+    fn detail_renders_html_and_exports_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("GIST_SECRET_BACKEND", "memory");
+        let e = Engine::open(dir.path().join("gist.db").to_str().unwrap()).unwrap();
+        let acc = crate::parse::tests::account();
+        e.storage.save_account(&acc).unwrap();
+        let raw = crate::parse::tests::RICH.as_bytes();
+        let p = parse::parse_message(raw, &acc, "inbox", 1, 1, 0).unwrap();
+        e.storage.upsert_synced(&p.message, &p.attachments, Some(raw)).unwrap();
+        let id = p.message.id.clone();
+
+        let d = e.call("get_message", &json!({"id": id})).unwrap();
+        let html = d["html"].as_str().unwrap();
+        assert!(html.contains("your order") && !html.contains("<script"));
+        assert!(html.contains("file://"), "inline logo served from cache: {}", html);
+        assert_eq!(d["has_remote"], true);
+        assert_eq!(d["attachments"].as_array().unwrap().len(), 1, "inline image is not listed");
+        assert_eq!(d["attachments"][0]["filename"], "receipt.pdf");
+
+        e.call("trust_sender_images", &json!({"email": "NEWS@shop.example"})).unwrap();
+        let d = e.call("get_message", &json!({"id": id})).unwrap();
+        assert_eq!(d["remote_allowed"], true);
+        assert!(d["html"].as_str().unwrap().contains("track.example"));
+
+        let out = dir.path().join("saved.pdf");
+        let path = e
+            .export_attachment(&json!({"message_id": id, "index": 1, "action": "save", "path": out.to_str().unwrap()}))
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"%PDF-1.4\n");
+        let opened = e.export_attachment(&json!({"message_id": id, "index": 1, "action": "open"})).unwrap();
+        assert!(opened.starts_with(dir.path().join("cache")) && opened.ends_with("receipt.pdf"));
+
+        // Forwarding pulls the attachment out of the stored source.
+        let fwd = Outgoing { forward: vec![smtp::ForwardRef { message_id: id.clone(), index: 1 }], ..Default::default() };
+        e.check_attachments(&fwd).unwrap();
+        let files = e.load_attachments(&fwd).unwrap();
+        assert_eq!((files[0].filename.as_str(), files[0].bytes.as_slice()), ("receipt.pdf", &b"%PDF-1.4\n"[..]));
+
+        let missing = Outgoing { attachments: vec!["/nonexistent/x.bin".into()], ..Default::default() };
+        assert!(e.check_attachments(&missing).unwrap_err().contains("not found"));
     }
 
     #[test]

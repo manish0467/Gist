@@ -16,6 +16,14 @@ changes you make offline are queued and pushed on the next sync.
   removes the message permanently.
 - Compose, reply and reply-all over SMTP, with proper `In-Reply-To` /
   `References` headers. Sent mail is saved to the server's Sent folder.
+- HTML mail rendered natively (no browser engine). Everything passes an
+  allowlist sanitizer: no scripts, style sheets, forms or event handlers.
+  Inline (`cid:`) images show; remote images (usually tracking pixels) are
+  blocked until you load them once or trust the sender. `v` switches to the
+  plain-text version.
+- Attachments: open with the default app or save anywhere. Attach files from a
+  picker or by drag and drop; forward a message with its attachments.
+  `mailto:` links open the composer.
 - AI ("get the gist"): bullet summaries, reply drafts in three tones, and
   questions about the open email. Works with Ollama locally or with Anthropic
   Claude, OpenAI (or any OpenAI-compatible server) and Google Gemini.
@@ -80,7 +88,7 @@ summary, draft or answer. Summaries are cached locally.
 
 ## Keyboard
 
-`j`/`k` move · `Space` gist · `r`/`a` reply/reply all · `d` AI draft ·
+`j`/`k` move · `Space` gist · `r`/`a` reply/reply all · `f` forward · `v` formatted/plain · `d` AI draft ·
 `c` compose · `e` archive · `#` delete · `i` back to inbox · `s` star ·
 `u` read/unread · `g` then `i/s/t/a/d` go to folder · `/` search ·
 `Ctrl+R` sync · `Ctrl+,` settings · `?` all shortcuts. Single-key shortcuts
@@ -92,6 +100,8 @@ are off while you type in a field or have a dialog open.
 core/            Rust engine (static library)
   src/engine.rs  command dispatch, sync workers, IDLE, send, AI, OAuth flow
   src/imap.rs    connect, folder discovery, UID sync, pushing queued changes
+  src/parse.rs   MIME parsing: headers, text/HTML bodies, attachments
+  src/render.rs  HTML sanitizer (ammonia), remote-content blocking
   src/storage.rs SQLite schema, migrations, queued operations
   src/smtp.rs    message building and sending (lettre)
   src/ai.rs      provider adapters with streaming

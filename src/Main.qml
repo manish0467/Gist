@@ -1,7 +1,9 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import QtQuick.Dialogs
 import QtQuick.Layouts
+import QtCore
 
 ApplicationWindow {
     id: win
@@ -23,6 +25,20 @@ ApplicationWindow {
     readonly property bool keysEnabled: !typing && !modalOpen
     readonly property bool hasThread: backend.currentThread.id !== undefined
     readonly property color dialogColor: "#1d1e23"
+    property bool showPlain: false
+
+    function openLink(link) {
+        if (link.toLowerCase().startsWith("mailto:")) composeDialog.openMailto(link)
+        else Qt.openUrlExternally(link)
+    }
+
+    FileDialog {
+        id: saveAttachmentDialog
+        property int attachmentIndex: -1
+        fileMode: FileDialog.SaveFile
+        currentFolder: StandardPaths.writableLocation(StandardPaths.DownloadLocation)
+        onAccepted: backend.saveAttachment(attachmentIndex, selectedFile)
+    }
 
     Connections {
         target: backend
@@ -46,6 +62,8 @@ ApplicationWindow {
     Shortcut { sequence: "C"; enabled: win.keysEnabled; onActivated: composeDialog.openNew() }
     Shortcut { sequence: "R"; enabled: win.keysEnabled && win.hasThread; onActivated: composeDialog.openReply(false, "") }
     Shortcut { sequence: "A"; enabled: win.keysEnabled && win.hasThread; onActivated: composeDialog.openReply(true, "") }
+    Shortcut { sequence: "F"; enabled: win.keysEnabled && win.hasThread; onActivated: composeDialog.openForward() }
+    Shortcut { sequence: "V"; enabled: win.keysEnabled && win.hasThread; onActivated: win.showPlain = !win.showPlain }
     Shortcut { sequence: "D"; enabled: win.keysEnabled && win.hasThread; onActivated: backend.generateReply("normal") }
     Shortcut { sequence: "/"; enabled: win.keysEnabled; onActivated: searchInput.forceActiveFocus() }
     Shortcut { sequence: "G,I"; enabled: win.keysEnabled; onActivated: backend.selectFolder("inbox") }
@@ -357,6 +375,7 @@ ApplicationWindow {
                                         color: "#ffffff"
                                         elide: Text.ElideRight
                                     }
+                                    Text { text: "📎"; visible: modelData.hasAttachments; font.pixelSize: 11 }
                                     Text { text: "★"; visible: modelData.isStarred; color: theme.accent; font.pixelSize: 11 }
                                     Text { text: modelData.date; font.pixelSize: 11; color: "#7e8391" }
                                 }
@@ -465,6 +484,13 @@ ApplicationWindow {
                                 ToolTip.visible: hovered
                                 ToolTip.text: qsTr("Reply all (A)")
                                 onClicked: composeDialog.openReply(true, "")
+                            }
+                            ToolButton {
+                                text: "↪"
+                                font.pixelSize: 17
+                                ToolTip.visible: hovered
+                                ToolTip.text: qsTr("Forward (F)")
+                                onClicked: composeDialog.openForward()
                             }
                             ToolButton {
                                 readonly property bool back: backend.activeFolder === "archive" || backend.activeFolder === "trash"
@@ -593,8 +619,127 @@ ApplicationWindow {
                                     }
                                 }
 
+                                // Attachments
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    visible: (backend.currentThread.attachments || []).length > 0
+                                    Repeater {
+                                        model: backend.currentThread.attachments || []
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            width: Math.min(260, chipRow.implicitWidth + 16)
+                                            height: 36
+                                            radius: 8
+                                            color: chipMouse.containsMouse ? "#262830" : "#1b1c22"
+                                            border.color: "#2f323c"
+                                            RowLayout {
+                                                id: chipRow
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 4
+                                                spacing: 6
+                                                Text { text: "📎"; font.pixelSize: 12 }
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    Layout.maximumWidth: 150
+                                                    text: modelData.filename
+                                                    color: "#ffffff"; font.pixelSize: 12
+                                                    elide: Text.ElideMiddle
+                                                }
+                                                Text { text: modelData.sizeLabel; color: "#7e8391"; font.pixelSize: 11 }
+                                                ToolButton {
+                                                    text: "⤓"
+                                                    implicitWidth: 28; implicitHeight: 28
+                                                    z: 2
+                                                    ToolTip.visible: hovered
+                                                    ToolTip.text: qsTr("Save as…")
+                                                    onClicked: {
+                                                        saveAttachmentDialog.attachmentIndex = modelData.index
+                                                        saveAttachmentDialog.selectedFile = saveAttachmentDialog.currentFolder + "/" + modelData.filename
+                                                        saveAttachmentDialog.open()
+                                                    }
+                                                }
+                                            }
+                                            MouseArea {
+                                                id: chipMouse
+                                                anchors.fill: parent
+                                                anchors.rightMargin: 32
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: backend.openAttachment(modelData.index)
+                                                ToolTip.visible: containsMouse
+                                                ToolTip.text: qsTr("Open %1").arg(modelData.mime)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Remote content banner
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: bannerRow.implicitHeight + 4
+                                    radius: 8
+                                    color: "#22242c"
+                                    visible: !win.showPlain && backend.currentThread.hasRemote === true && !backend.currentThread.remoteAllowed
+                                    RowLayout {
+                                        id: bannerRow
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 12
+                                        anchors.rightMargin: 6
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: qsTr("Remote images are blocked to protect your privacy.")
+                                            color: "#a0a4b0"; font.pixelSize: 12
+                                            elide: Text.ElideRight
+                                        }
+                                        Button { flat: true; text: qsTr("Load images"); onClicked: backend.loadRemoteImages() }
+                                        Button { flat: true; text: qsTr("Always for this sender"); onClicked: backend.trustSenderImages() }
+                                    }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    visible: (backend.currentThread.html || "").length > 0
+                                    Item { Layout.fillWidth: true }
+                                    Text {
+                                        text: win.showPlain ? qsTr("Show formatted (V)") : qsTr("Show plain text (V)")
+                                        color: "#7e8391"; font.pixelSize: 11; font.underline: true
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: win.showPlain = !win.showPlain }
+                                    }
+                                }
+
+                                // HTML mail is shown on light "paper": it is designed for a white background.
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: htmlView.implicitHeight + 32
+                                    visible: !win.showPlain && (backend.currentThread.html || "").length > 0
+                                    radius: 8
+                                    color: "#ffffff"
+                                    clip: true
+                                    TextEdit {
+                                        id: htmlView
+                                        x: 16; y: 16
+                                        width: parent.width - 32
+                                        text: parent.visible ? backend.currentThread.html : ""
+                                        textFormat: TextEdit.RichText
+                                        wrapMode: Text.Wrap
+                                        color: "#1f2328"
+                                        font.pixelSize: 14
+                                        readOnly: true
+                                        selectByMouse: true
+                                        activeFocusOnPress: false
+                                        onLinkActivated: (link) => win.openLink(link)
+                                        HoverHandler { cursorShape: htmlView.hoveredLink ? Qt.PointingHandCursor : Qt.IBeamCursor }
+                                        ToolTip.visible: hoveredLink.length > 0
+                                        ToolTip.text: hoveredLink
+                                        ToolTip.delay: 300
+                                    }
+                                }
+
                                 TextEdit {
                                     Layout.fillWidth: true
+                                    visible: win.showPlain || (backend.currentThread.html || "").length === 0
                                     text: backend.currentThread.body || qsTr("(This message has no text content.)")
                                     font.pixelSize: 14
                                     color: "#d8dce6"
@@ -752,14 +897,48 @@ ApplicationWindow {
         height: Math.min(win.height - 60, 640)
         modal: true
         closePolicy: Popup.NoAutoClose
-        title: inReplyTo.length > 0 ? qsTr("Reply") : qsTr("New message")
+        title: isForward ? qsTr("Forward") : inReplyTo.length > 0 ? qsTr("Reply") : qsTr("New message")
 
         property string inReplyTo: ""
         property string references: ""
         property string error: ""
+        property bool isForward: false
+
+        ListModel { id: attachmentModel }
+
+        FileDialog {
+            id: attachDialog
+            fileMode: FileDialog.OpenFiles
+            onAccepted: composeDialog.addFiles(selectedFiles)
+        }
+
+        DropArea {
+            anchors.fill: parent
+            z: 10
+            onDropped: (drop) => { if (drop.hasUrls) { composeDialog.addFiles(drop.urls); drop.accept() } }
+            Rectangle {
+                anchors.fill: parent
+                visible: parent.containsDrag
+                color: Qt.rgba(1, 1, 1, 0.06)
+                border.color: theme.accent
+                border.width: 2
+                radius: 12
+                Text { anchors.centerIn: parent; text: qsTr("Drop to attach"); color: theme.accent; font.pixelSize: 16 }
+            }
+        }
+
+        function addFiles(urls) {
+            for (let i = 0; i < urls.length; ++i) {
+                const u = urls[i].toString()
+                if (!u.startsWith("file:")) continue
+                const name = decodeURIComponent(u.substring(u.lastIndexOf("/") + 1))
+                attachmentModel.append({ "kind": "file", "url": u, "filename": name, "sizeLabel": "", "messageId": "", "index": -1 })
+            }
+        }
 
         function reset() {
-            error = ""; inReplyTo = ""; references = ""
+            error = ""; inReplyTo = ""; references = ""; isForward = false
+            attachmentModel.clear()
             toField.text = ""; ccField.text = ""; bccField.text = ""
             subjectField.text = ""; bodyArea.text = ""
             showCc.checked = false
@@ -791,8 +970,44 @@ ApplicationWindow {
             bodyArea.forceActiveFocus()
             bodyArea.cursorPosition = draft.length
         }
+        function openForward() {
+            const ctx = backend.forwardContext()
+            if (!ctx.subject) return
+            reset()
+            isForward = true
+            selectAccount(ctx.accountId)
+            subjectField.text = ctx.subject
+            bodyArea.text = "\n\n" + ctx.quote
+            for (let i = 0; i < ctx.forward.length; ++i) {
+                const a = ctx.forward[i]
+                attachmentModel.append({ "kind": "forward", "url": "", "filename": a.filename, "sizeLabel": a.sizeLabel,
+                                         "messageId": a.messageId, "index": a.index })
+            }
+            open()
+            toField.forceActiveFocus()
+        }
+        function openMailto(link) {
+            if (!backend.hasAccounts) { accountDialog.openNew(); return }
+            const m = backend.parseMailto(link)
+            reset()
+            toField.text = m.to || ""
+            ccField.text = m.cc || ""
+            bccField.text = m.bcc || ""
+            showCc.checked = ccField.text.length > 0 || bccField.text.length > 0
+            subjectField.text = m.subject || ""
+            bodyArea.text = m.body || ""
+            open()
+            (toField.text.length > 0 ? subjectField : toField).forceActiveFocus()
+        }
         function send() {
+            const files = [], forward = []
+            for (let i = 0; i < attachmentModel.count; ++i) {
+                const a = attachmentModel.get(i)
+                if (a.kind === "file") files.push(a.url)
+                else forward.push({ "messageId": a.messageId, "index": a.index })
+            }
             error = backend.sendMail({
+                "files": files, "forward": forward,
                 "accountId": backend.accounts[fromBox.currentIndex] ? backend.accounts[fromBox.currentIndex].id : "",
                 "to": toField.text, "cc": ccField.text, "bcc": bccField.text,
                 "subject": subjectField.text, "body": bodyArea.text,
@@ -857,10 +1072,47 @@ ApplicationWindow {
                     background: Rectangle { radius: 6; color: "#1b1c22" }
                 }
             }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 6
+                visible: attachmentModel.count > 0
+                Repeater {
+                    model: attachmentModel
+                    delegate: Rectangle {
+                        required property int index
+                        required property string filename
+                        required property string sizeLabel
+                        height: 30
+                        width: Math.min(240, attRow.implicitWidth + 12)
+                        radius: 6
+                        color: "#24262d"
+                        RowLayout {
+                            id: attRow
+                            anchors.fill: parent
+                            anchors.leftMargin: 8
+                            spacing: 4
+                            Text { text: "📎"; font.pixelSize: 11 }
+                            Text { Layout.maximumWidth: 150; text: filename; color: "#ffffff"; font.pixelSize: 12; elide: Text.ElideMiddle }
+                            Text { text: sizeLabel; visible: sizeLabel.length > 0; color: "#7e8391"; font.pixelSize: 11 }
+                            ToolButton {
+                                text: "✕"
+                                implicitWidth: 26; implicitHeight: 26
+                                onClicked: attachmentModel.remove(index)
+                            }
+                        }
+                    }
+                }
+            }
             ErrorText { text: composeDialog.error }
             RowLayout {
                 Layout.fillWidth: true
-                Text { text: qsTr("Ctrl+Enter to send · Esc to close"); color: "#7e8391"; font.pixelSize: 11 }
+                Button {
+                    text: qsTr("📎 Attach")
+                    flat: true
+                    enabled: !backend.isSending
+                    onClicked: attachDialog.open()
+                }
+                Text { text: qsTr("Ctrl+Enter to send · Esc to close · drop files to attach"); color: "#7e8391"; font.pixelSize: 11 }
                 Item { Layout.fillWidth: true }
                 BusyIndicator { running: backend.isSending; visible: running; Layout.preferredWidth: 24; Layout.preferredHeight: 24 }
                 Button { text: qsTr("Discard"); enabled: !backend.isSending; onClicked: { composeDialog.reset(); composeDialog.close() } }
@@ -1242,6 +1494,8 @@ ApplicationWindow {
                     { "key": "J / K", "desc": qsTr("Next / previous message") },
                     { "key": "Space", "desc": qsTr("Get the gist (AI summary)") },
                     { "key": "R / A", "desc": qsTr("Reply / reply all") },
+                    { "key": "F", "desc": qsTr("Forward (with attachments)") },
+                    { "key": "V", "desc": qsTr("Switch formatted / plain text") },
                     { "key": "D", "desc": qsTr("Draft a reply with AI") },
                     { "key": "C", "desc": qsTr("Compose") },
                     { "key": "E", "desc": qsTr("Archive") },

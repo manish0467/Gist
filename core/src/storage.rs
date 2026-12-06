@@ -1,13 +1,22 @@
-use crate::models::{Account, AuthKind, Message};
+use crate::models::{Account, Attachment, AuthKind, Message};
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
+
+/// Raw sources above this size are not kept; attachments of such messages are
+/// fetched from the server when opened.
+pub const MAX_STORED_RAW: usize = 25 * 1024 * 1024;
 
 const MESSAGE_COLUMNS: &str = "id, account_id, remote_uid, message_id, in_reply_to, refs, sender_name, \
      sender_email, to_addrs, cc_addrs, subject, snippet, body, date, date_ts, folder, is_unread, \
-     is_starred, is_important, summary";
+     is_starred, is_important, summary, body_html, has_attachments";
+
+/// Same shape as MESSAGE_COLUMNS without the (large) bodies, for list views.
+const LIST_COLUMNS: &str = "id, account_id, remote_uid, message_id, in_reply_to, refs, sender_name, \
+     sender_email, to_addrs, cc_addrs, subject, snippet, '', date, date_ts, folder, is_unread, \
+     is_starred, is_important, summary, '', has_attachments";
 
 /// A queued change that still has to be pushed to the IMAP server.
 #[derive(Debug, Clone)]
@@ -81,6 +90,15 @@ impl Storage {
             // The v1 message cache is incomplete (no dates, flags or headers):
             // drop it and let the next sync rebuild it.
             conn.execute_batch("DROP TABLE IF EXISTS messages;")?;
+        } else if version == 2 {
+            // v3 adds HTML bodies and attachments: rebuild the cache so every
+            // message gets them.
+            conn.execute_batch(
+                "ALTER TABLE messages ADD COLUMN body_html TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE messages ADD COLUMN has_attachments INTEGER NOT NULL DEFAULT 0;
+                 DELETE FROM messages;
+                 DELETE FROM folders;",
+            )?;
         }
 
         conn.execute_batch(
@@ -118,12 +136,30 @@ impl Storage {
                 is_unread INTEGER NOT NULL,
                 is_starred INTEGER NOT NULL,
                 is_important INTEGER NOT NULL DEFAULT 0,
-                summary TEXT NOT NULL DEFAULT ''
+                summary TEXT NOT NULL DEFAULT '',
+                body_html TEXT NOT NULL DEFAULT '',
+                has_attachments INTEGER NOT NULL DEFAULT 0
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_remote
                 ON messages(account_id, folder, remote_uid) WHERE remote_uid > 0;
             CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(folder, date_ts DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_msgid ON messages(account_id, message_id);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                idx INTEGER NOT NULL,
+                filename TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                content_id TEXT NOT NULL DEFAULT '',
+                inline INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (message_id, idx)
+            );
+
+            CREATE TABLE IF NOT EXISTS raw_messages (
+                message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                raw BLOB NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS folders (
                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -232,7 +268,7 @@ impl Storage {
 
     /// Inserts or updates a message fetched from the server. Returns true when
     /// the message was not known locally before.
-    pub fn upsert_synced(&self, msg: &Message) -> Result<bool> {
+    pub fn upsert_synced(&self, msg: &Message, attachments: &[Attachment], raw: Option<&[u8]>) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
 
         let existing: Option<String> = conn
@@ -269,21 +305,21 @@ impl Storage {
             }
         }
 
-        Self::insert(&conn, msg)?;
+        Self::insert(&conn, msg, attachments, raw)?;
         Ok(true)
     }
 
     /// Inserts a message that only exists locally so far (e.g. just sent).
-    pub fn insert_local(&self, msg: &Message) -> Result<()> {
+    pub fn insert_local(&self, msg: &Message, attachments: &[Attachment], raw: Option<&[u8]>) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        Self::insert(&conn, msg)
+        Self::insert(&conn, msg, attachments, raw)
     }
 
-    fn insert(conn: &Connection, msg: &Message) -> Result<()> {
+    fn insert(conn: &Connection, msg: &Message, attachments: &[Attachment], raw: Option<&[u8]>) -> Result<()> {
         conn.execute(
             &format!(
                 "INSERT OR REPLACE INTO messages ({}) VALUES
-                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                 MESSAGE_COLUMNS
             ),
             params![
@@ -307,7 +343,59 @@ impl Storage {
                 msg.is_starred,
                 msg.is_important,
                 msg.summary,
+                msg.body_html,
+                msg.has_attachments,
             ],
+        )?;
+        conn.execute("DELETE FROM attachments WHERE message_id = ?1", [&msg.id])?;
+        for a in attachments {
+            conn.execute(
+                "INSERT INTO attachments (message_id, idx, filename, mime, size, content_id, inline)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![msg.id, a.idx, a.filename, a.mime, a.size as i64, a.content_id, a.inline],
+            )?;
+        }
+        if let Some(raw) = raw.filter(|r| r.len() <= MAX_STORED_RAW) {
+            conn.execute(
+                "INSERT OR REPLACE INTO raw_messages (message_id, raw) VALUES (?1, ?2)",
+                params![msg.id, raw],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn attachments(&self, message_id: &str) -> Result<Vec<Attachment>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT idx, filename, mime, size, content_id, inline FROM attachments WHERE message_id = ?1 ORDER BY idx",
+        )?;
+        let rows = stmt.query_map([message_id], |r| {
+            Ok(Attachment {
+                idx: r.get(0)?,
+                filename: r.get(1)?,
+                mime: r.get(2)?,
+                size: r.get::<_, i64>(3)? as u64,
+                content_id: r.get(4)?,
+                inline: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn raw(&self, message_id: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT raw FROM raw_messages WHERE message_id = ?1", [message_id], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_raw(&self, message_id: &str, raw: &[u8]) -> Result<()> {
+        if raw.len() > MAX_STORED_RAW {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO raw_messages (message_id, raw) VALUES (?1, ?2)",
+            params![message_id, raw],
         )?;
         Ok(())
     }
@@ -316,7 +404,7 @@ impl Storage {
     /// subject, sender and body.
     pub fn get_messages(&self, folder: &str, query: &str, limit: u32) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
-        let mut sql = format!("SELECT {} FROM messages WHERE 1 = 1", MESSAGE_COLUMNS);
+        let mut sql = format!("SELECT {} FROM messages WHERE 1 = 1", LIST_COLUMNS);
         match folder {
             "all" => {}
             // Starred mail in Trash is not something anyone wants to see in Starred.
@@ -486,6 +574,8 @@ impl Storage {
             is_starred: row.get(17)?,
             is_important: row.get(18)?,
             summary: row.get(19)?,
+            body_html: row.get(20)?,
+            has_attachments: row.get(21)?,
         })
     }
 
@@ -611,9 +701,9 @@ mod tests {
     fn upsert_orders_and_dedupes() {
         let s = Storage::new(":memory:").unwrap();
         s.save_account(&account("a")).unwrap();
-        assert!(s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 100)).unwrap());
-        assert!(s.upsert_synced(&msg("a", "inbox", 2, "<2@x>", 300)).unwrap());
-        assert!(!s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 100)).unwrap());
+        assert!(s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 100), &[], None).unwrap());
+        assert!(s.upsert_synced(&msg("a", "inbox", 2, "<2@x>", 300), &[], None).unwrap());
+        assert!(!s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 100), &[], None).unwrap());
 
         let list = s.get_messages("inbox", "", 100).unwrap();
         assert_eq!(list.len(), 2);
@@ -624,12 +714,12 @@ mod tests {
     fn moved_placeholder_gets_real_uid() {
         let s = Storage::new(":memory:").unwrap();
         s.save_account(&account("a")).unwrap();
-        s.upsert_synced(&msg("a", "inbox", 7, "<7@x>", 100)).unwrap();
+        s.upsert_synced(&msg("a", "inbox", 7, "<7@x>", 100), &[], None).unwrap();
         s.move_local("a:inbox:7", "archive").unwrap();
         s.move_local("a:inbox:7", "archive").unwrap();
 
         // The archive sync later sees the same message under a new UID.
-        let fresh = s.upsert_synced(&msg("a", "archive", 42, "<7@x>", 100)).unwrap();
+        let fresh = s.upsert_synced(&msg("a", "archive", 42, "<7@x>", 100), &[], None).unwrap();
         assert!(!fresh);
         let archived = s.get_messages("archive", "", 10).unwrap();
         assert_eq!(archived.len(), 1);
@@ -641,8 +731,8 @@ mod tests {
     fn search_counts_and_prune() {
         let s = Storage::new(":memory:").unwrap();
         s.save_account(&account("a")).unwrap();
-        s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 1)).unwrap();
-        s.upsert_synced(&msg("a", "inbox", 2, "<2@x>", 2)).unwrap();
+        s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 1), &[], None).unwrap();
+        s.upsert_synced(&msg("a", "inbox", 2, "<2@x>", 2), &[], None).unwrap();
         s.set_flag("a:inbox:2", "is_starred", true).unwrap();
 
         assert_eq!(s.get_messages("inbox", "Subject 2", 10).unwrap().len(), 1);
@@ -685,12 +775,74 @@ mod tests {
     }
 
     #[test]
+    fn attachments_and_raw_follow_the_message() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        let att = Attachment { idx: 0, filename: "a.pdf".into(), mime: "application/pdf".into(), size: 3, ..Default::default() };
+        s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 1), &[att.clone()], Some(b"raw")).unwrap();
+        assert_eq!(s.attachments("a:inbox:1").unwrap(), vec![att]);
+        assert_eq!(s.raw("a:inbox:1").unwrap().as_deref(), Some(&b"raw"[..]));
+        // Moving keeps them (same row); deleting removes them.
+        s.move_local("a:inbox:1", "archive").unwrap();
+        assert_eq!(s.attachments("a:inbox:1").unwrap().len(), 1);
+        s.delete_message("a:inbox:1").unwrap();
+        assert!(s.attachments("a:inbox:1").unwrap().is_empty());
+        assert!(s.raw("a:inbox:1").unwrap().is_none());
+    }
+
+    #[test]
+    fn list_omits_bodies_but_get_has_them() {
+        let s = Storage::new(":memory:").unwrap();
+        s.save_account(&account("a")).unwrap();
+        let mut m = msg("a", "inbox", 1, "<1@x>", 1);
+        m.body = "full body".into();
+        m.body_html = "<p>hi</p>".into();
+        s.upsert_synced(&m, &[], None).unwrap();
+        let listed = &s.get_messages("inbox", "full body", 10).unwrap()[0];
+        assert!(listed.body.is_empty() && listed.body_html.is_empty());
+        let full = s.get_message(&m.id).unwrap().unwrap();
+        assert_eq!((full.body.as_str(), full.body_html.as_str()), ("full body", "<p>hi</p>"));
+    }
+
+    #[test]
+    fn migrates_v2_by_rebuilding_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let s = Storage::new(path.to_str().unwrap()).unwrap();
+            s.save_account(&account("a")).unwrap();
+            s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 1), &[], None).unwrap();
+            let c = s.conn.lock().unwrap();
+            c.execute_batch(
+                "DROP TABLE attachments; DROP TABLE raw_messages;
+                 DROP TABLE messages;
+                 CREATE TABLE messages (
+                   id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                   remote_uid INTEGER NOT NULL, message_id TEXT NOT NULL DEFAULT '', in_reply_to TEXT NOT NULL DEFAULT '',
+                   refs TEXT NOT NULL DEFAULT '', sender_name TEXT NOT NULL, sender_email TEXT NOT NULL,
+                   to_addrs TEXT NOT NULL DEFAULT '', cc_addrs TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL,
+                   snippet TEXT NOT NULL, body TEXT NOT NULL, date TEXT NOT NULL, date_ts INTEGER NOT NULL DEFAULT 0,
+                   folder TEXT NOT NULL, is_unread INTEGER NOT NULL, is_starred INTEGER NOT NULL,
+                   is_important INTEGER NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '');
+                 INSERT INTO messages (id, account_id, remote_uid, sender_name, sender_email, subject, snippet, body,
+                   date, folder, is_unread, is_starred) VALUES ('old', 'a', 1, 'x', 'x', 's', 's', 'b', 'd', 'inbox', 1, 0);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let s = Storage::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(s.get_accounts().unwrap().len(), 1);
+        assert!(s.get_messages("inbox", "", 10).unwrap().is_empty());
+        s.upsert_synced(&msg("a", "inbox", 1, "<1@x>", 1), &[], None).unwrap();
+    }
+
+    #[test]
     fn known_correspondent() {
         let s = Storage::new(":memory:").unwrap();
         s.save_account(&account("a")).unwrap();
         let mut sent = msg("a", "sent", 1, "<s@x>", 1);
         sent.to_addrs = "Bob <Bob@Example.com>".into();
-        s.upsert_synced(&sent).unwrap();
+        s.upsert_synced(&sent, &[], None).unwrap();
         assert!(s.is_known_correspondent("a", "bob@example.com").unwrap());
         assert!(!s.is_known_correspondent("a", "eve@example.com").unwrap());
     }

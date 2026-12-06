@@ -11,6 +11,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QUrl>
+#include <QUrlQuery>
 #include <atomic>
 
 namespace {
@@ -48,6 +49,7 @@ QVariantMap toUi(const QJsonObject &o, const QHash<QString, QString> &accountCol
     m["isUnread"] = o.value("is_unread").toBool();
     m["isStarred"] = o.value("is_starred").toBool();
     m["isImportant"] = o.value("is_important").toBool();
+    m["hasAttachments"] = o.value("has_attachments").toBool();
     m["summary"] = o.value("summary").toString();
     m["messageId"] = o.value("message_id").toString();
     m["references"] = o.value("references").toString();
@@ -190,8 +192,10 @@ void Backend::reloadThreads(const QString &keepId) {
     emit threadsChanged();
     emit selectedThreadIndexChanged();
     emit currentThreadChanged();
-    if (selectionChanged)
+    if (selectionChanged || m_detail.value("id").toString() != currentId()) {
         loadCurrentAi();
+        loadDetail();
+    }
 }
 
 void Backend::reloadCounts() {
@@ -202,9 +206,47 @@ void Backend::reloadCounts() {
 }
 
 QVariantMap Backend::currentThread() const {
-    if (m_selectedThreadIndex >= 0 && m_selectedThreadIndex < m_threads.size())
-        return m_threads[m_selectedThreadIndex].toMap();
-    return {};
+    if (m_selectedThreadIndex < 0 || m_selectedThreadIndex >= m_threads.size())
+        return {};
+    QVariantMap t = m_threads[m_selectedThreadIndex].toMap();
+    if (m_detail.value("id") == t.value("id")) {
+        for (auto it = m_detail.cbegin(); it != m_detail.cend(); ++it)
+            t.insert(it.key(), it.value());
+    }
+    return t;
+}
+
+void Backend::loadDetail(bool allowRemote) {
+    m_detail.clear();
+    const QString id = m_selectedThreadIndex >= 0 && m_selectedThreadIndex < m_threads.size()
+                           ? m_threads[m_selectedThreadIndex].toMap().value("id").toString()
+                           : QString();
+    if (!id.isEmpty()) {
+        const QJsonObject d = call("get_message", QJsonObject{{"id", id}, {"allow_remote", allowRemote}}).toObject();
+        if (!d.isEmpty()) {
+            QVariantList atts;
+            for (const auto &v : d.value("attachments").toArray()) {
+                const QJsonObject a = v.toObject();
+                atts.append(QVariantMap{
+                    {"index", a.value("index").toInt()},
+                    {"filename", a.value("filename").toString()},
+                    {"mime", a.value("mime").toString()},
+                    {"size", a.value("size").toDouble()},
+                    {"sizeLabel", sizeLabel(qint64(a.value("size").toDouble()))},
+                });
+            }
+            m_detail = {
+                {"id", id},
+                {"body", d.value("body").toString()},
+                {"html", d.value("html").toString()},
+                {"hasRemote", d.value("has_remote").toBool()},
+                {"remoteAllowed", d.value("remote_allowed").toBool()},
+                {"senderTrusted", d.value("sender_trusted").toBool()},
+                {"attachments", atts},
+            };
+        }
+    }
+    emit currentThreadChanged();
 }
 
 QString Backend::currentId() const {
@@ -256,8 +298,10 @@ void Backend::selectThread(int index) {
     m_selectedThreadIndex = index;
     emit selectedThreadIndexChanged();
     emit currentThreadChanged();
-    if (changed)
+    if (changed) {
         loadCurrentAi();
+        loadDetail();
+    }
 
     QVariantMap t = m_threads[index].toMap();
     if (t.value("isUnread").toBool()) {
@@ -344,6 +388,39 @@ void Backend::deleteCurrent() {
 
 void Backend::moveCurrentToInbox() {
     moveCurrent("move", "inbox", tr("Moved to Inbox"));
+}
+
+void Backend::loadRemoteImages() {
+    loadDetail(true);
+}
+
+void Backend::trustSenderImages() {
+    const QString email = currentThread().value("senderEmail").toString();
+    QString err;
+    call("trust_sender_images", QJsonObject{{"email", email}}, &err);
+    if (!err.isEmpty())
+        setStatus(err);
+    loadDetail();
+}
+
+void Backend::openAttachment(int index) {
+    const QString id = currentId();
+    if (id.isEmpty())
+        return;
+    setStatus(tr("Opening attachment…"));
+    call("attachment", QJsonObject{{"request_id", "open"}, {"action", "open"}, {"message_id", id}, {"index", index}});
+}
+
+void Backend::saveAttachment(int index, const QUrl &destination) {
+    const QString id = currentId();
+    if (id.isEmpty() || !destination.isLocalFile())
+        return;
+    call("attachment", QJsonObject{{"request_id", "save"}, {"action", "save"}, {"message_id", id},
+                                   {"index", index}, {"path", destination.toLocalFile()}});
+}
+
+QString Backend::sizeLabel(qint64 bytes) {
+    return QLocale().formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat);
 }
 
 void Backend::refresh() {
@@ -462,6 +539,46 @@ QVariantMap Backend::replyContext(bool replyAll) const {
     };
 }
 
+QVariantMap Backend::forwardContext() const {
+    const QVariantMap t = currentThread();
+    if (t.isEmpty())
+        return {};
+    QString subject = t.value("subject").toString();
+    if (!subject.startsWith("fwd:", Qt::CaseInsensitive) && !subject.startsWith("fw:", Qt::CaseInsensitive))
+        subject = "Fwd: " + subject;
+    const QString header = tr("---------- Forwarded message ----------") + "\n"
+                           + tr("From: %1 <%2>").arg(t.value("senderName").toString(), t.value("senderEmail").toString()) + "\n"
+                           + tr("Date: %1").arg(t.value("dateFull").toString()) + "\n"
+                           + tr("Subject: %1").arg(t.value("subject").toString()) + "\n"
+                           + tr("To: %1").arg(t.value("to").toString()) + "\n";
+    QVariantList forward;
+    for (const auto &a : t.value("attachments").toList()) {
+        const QVariantMap m = a.toMap();
+        forward.append(QVariantMap{{"messageId", t.value("id")}, {"index", m.value("index")},
+                                   {"filename", m.value("filename")}, {"sizeLabel", m.value("sizeLabel")}});
+    }
+    return {
+        {"accountId", t.value("accountId")},
+        {"subject", subject},
+        {"quote", header + "\n" + t.value("body").toString()},
+        {"forward", forward},
+    };
+}
+
+QVariantMap Backend::parseMailto(const QString &link) {
+    const QUrl url(link);
+    QVariantMap out{{"to", QUrl::fromPercentEncoding(url.path().toUtf8())}};
+    const QUrlQuery q(url);
+    for (const auto &item : q.queryItems(QUrl::FullyDecoded)) {
+        const QString key = item.first.toLower();
+        if (key == "to")
+            out["to"] = out["to"].toString().isEmpty() ? item.second : out["to"].toString() + ", " + item.second;
+        else if (key == "cc" || key == "bcc" || key == "subject" || key == "body")
+            out[key] = item.second;
+    }
+    return out;
+}
+
 QString Backend::sendMail(const QVariantMap &mail) {
     if (m_sending)
         return tr("Still sending the previous message.");
@@ -476,6 +593,18 @@ QString Backend::sendMail(const QVariantMap &mail) {
         {"in_reply_to", mail.value("inReplyTo").toString()},
         {"references", mail.value("references").toString()},
     };
+    QJsonArray files;
+    for (const auto &f : mail.value("files").toList()) {
+        const QUrl u(f.toString());
+        files.append(u.isLocalFile() ? u.toLocalFile() : f.toString());
+    }
+    p["attachments"] = files;
+    QJsonArray forward;
+    for (const auto &f : mail.value("forward").toList()) {
+        const QVariantMap m = f.toMap();
+        forward.append(QJsonObject{{"message_id", m.value("messageId").toString()}, {"index", m.value("index").toInt()}});
+    }
+    p["forward"] = forward;
     QString err;
     call("send", p, &err);
     if (!err.isEmpty())
@@ -628,6 +757,18 @@ void Backend::onCoreEvent(const QString &eventJson) {
     } else if (event == "oauth_error") {
         setStatus(o.value("error").toString());
         emit oauthFailed(o.value("error").toString());
+    } else if (event == "attachment_ready") {
+        const QString path = o.value("path").toString();
+        if (o.value("action").toString() == "open") {
+            if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
+                setStatus(tr("No application to open %1").arg(path));
+            else
+                setStatus({});
+        } else {
+            setStatus(tr("Saved to %1").arg(path));
+        }
+    } else if (event == "attachment_error") {
+        setStatus(o.value("error").toString());
     } else if (event == "status") {
         setStatus(o.value("message").toString());
     }

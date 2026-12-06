@@ -2,9 +2,9 @@
 //! and IDLE.
 
 use crate::models::{Account, Message, LOGICAL_FOLDERS};
+use crate::parse::parse_message;
 use crate::oauth::{Credential, XOAuth2};
 use crate::storage::{FolderState, PendingOp, Storage};
-use mail_parser::{Address, MessageParser};
 use native_tls::{TlsConnector, TlsStream};
 use std::collections::{HashMap, HashSet};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -191,7 +191,6 @@ pub fn sync_folder(
     fresh.sort_unstable_by(|a, b| b.cmp(a));
     fresh.truncate(if incremental { INCREMENTAL_LIMIT } else { INITIAL_WINDOW });
 
-    let parser = MessageParser::default();
     let mut new_messages = Vec::new();
     for chunk in fresh.chunks(FETCH_CHUNK) {
         let set = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
@@ -203,15 +202,19 @@ pub fn sync_folder(
             let (Some(uid), Some(raw)) = (f.uid, f.body()) else { continue };
             let (seen, flagged) = flag_bits(f.flags());
             let internal_ts = f.internal_date().map(|d| d.timestamp()).unwrap_or(0);
-            let Some(mut msg) = parse_message(&parser, raw, account, logical, uid, validity, internal_ts) else {
+            let Some(parsed) = parse_message(raw, account, logical, uid, validity, internal_ts) else {
                 continue;
             };
+            let mut msg = parsed.message;
             msg.is_unread = !seen;
             msg.is_starred = flagged;
             msg.is_important = msg.is_important
                 || flagged
                 || storage.is_known_correspondent(&account.id, &msg.sender_email).unwrap_or(false);
-            if storage.upsert_synced(&msg).map_err(|e| e.to_string())? {
+            if storage
+                .upsert_synced(&msg, &parsed.attachments, Some(raw))
+                .map_err(|e| e.to_string())?
+            {
                 new_messages.push(msg);
             }
         }
@@ -230,110 +233,6 @@ pub fn sync_folder(
 fn flag_bits(flags: &[imap::types::Flag<'_>]) -> (bool, bool) {
     use imap::types::Flag;
     (flags.contains(&Flag::Seen), flags.contains(&Flag::Flagged))
-}
-
-fn format_addresses(addr: Option<&Address>) -> String {
-    addr.map(|a| {
-        a.iter()
-            .filter_map(|x| {
-                let email = x.address()?;
-                Some(match x.name() {
-                    Some(n) if !n.is_empty() => format!("{} <{}>", n, email),
-                    _ => email.to_string(),
-                })
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    })
-    .unwrap_or_default()
-}
-
-fn bracket(id: &str) -> String {
-    let id = id.trim();
-    if id.is_empty() || id.starts_with('<') {
-        id.to_string()
-    } else {
-        format!("<{}>", id)
-    }
-}
-
-pub fn make_snippet(body: &str) -> String {
-    let collapsed = body
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('>'))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let collapsed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() > 140 {
-        format!("{}…", collapsed.chars().take(139).collect::<String>().trim_end())
-    } else {
-        collapsed
-    }
-}
-
-pub fn parse_message(
-    parser: &MessageParser,
-    raw: &[u8],
-    account: &Account,
-    logical: &str,
-    uid: u32,
-    validity: u32,
-    internal_ts: i64,
-) -> Option<Message> {
-    let parsed = parser.parse(raw)?;
-    let from = parsed.from().and_then(|f| f.first());
-    let sender_email = from.and_then(|a| a.address()).unwrap_or("").to_string();
-    let sender_name = from
-        .and_then(|a| a.name())
-        .filter(|n| !n.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| sender_email.split('@').next().unwrap_or("Unknown").to_string());
-    let subject = parsed.subject().unwrap_or("(No subject)").to_string();
-    let body = parsed
-        .body_text(0)
-        .map(|b| b.replace("\r\n", "\n"))
-        .unwrap_or_default();
-    let date_ts = parsed.date().map(|d| d.to_timestamp()).filter(|t| *t > 0).unwrap_or(internal_ts);
-    let date = chrono::DateTime::from_timestamp(date_ts, 0).map(|d| d.to_rfc3339()).unwrap_or_default();
-
-    let priority = parsed.header_raw("X-Priority").unwrap_or("").trim().to_string();
-    let importance = parsed.header_raw("Importance").unwrap_or("").trim().to_lowercase();
-    let is_important = priority.starts_with('1') || priority.starts_with('2') || importance == "high";
-
-    let refs = parsed
-        .references()
-        .as_text_list()
-        .map(|l| l.iter().map(|r| bracket(r)).collect::<Vec<_>>().join(" "))
-        .unwrap_or_default();
-    let in_reply_to = parsed
-        .in_reply_to()
-        .as_text_list()
-        .and_then(|l| l.first().map(|r| bracket(r)))
-        .unwrap_or_default();
-
-    Some(Message {
-        id: format!("{}:{}:{}:{}", account.id, logical, validity, uid),
-        account_id: account.id.clone(),
-        remote_uid: uid,
-        message_id: parsed.message_id().map(bracket).unwrap_or_default(),
-        in_reply_to,
-        references: refs,
-        sender_name,
-        sender_email,
-        to_addrs: format_addresses(parsed.to()),
-        cc_addrs: format_addresses(parsed.cc()),
-        snippet: make_snippet(&body),
-        subject,
-        body,
-        date,
-        date_ts,
-        folder: logical.to_string(),
-        is_unread: true,
-        is_starred: false,
-        is_important,
-        summary: String::new(),
-    })
 }
 
 pub enum OpOutcome {
@@ -418,6 +317,20 @@ pub fn apply_op(
     }
 }
 
+/// Downloads one message's raw source (used when it was too large to keep).
+pub fn fetch_raw(session: &mut Session, remote: &str, uid: u32) -> Result<Vec<u8>, String> {
+    session.select(remote).map_err(|e| format!("Could not open {}: {}", remote, e))?;
+    let fetches = session
+        .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
+        .map_err(|e| format!("Download failed: {}", e))?;
+    fetches
+        .iter()
+        .find(|f| f.uid == Some(uid))
+        .and_then(|f| f.body())
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| "The message is no longer on the server.".to_string())
+}
+
 /// Saves a sent message to the Sent folder (servers other than Gmail do not
 /// do this themselves).
 pub fn append_sent(session: &mut Session, remote_sent: &str, raw: &[u8]) -> Result<(), String> {
@@ -433,22 +346,6 @@ pub fn all_logical() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::AuthKind;
-
-    fn account() -> Account {
-        Account {
-            id: "a".into(),
-            name: "Me".into(),
-            email: "me@example.com".into(),
-            imap_host: "imap.example.com".into(),
-            imap_port: 993,
-            smtp_host: String::new(),
-            smtp_port: 465,
-            username: "me".into(),
-            auth: AuthKind::Password,
-            color: String::new(),
-        }
-    }
 
     #[test]
     fn maps_special_use_and_names() {
@@ -470,29 +367,4 @@ mod tests {
         assert!(!m.contains_key("archive"));
     }
 
-    #[test]
-    fn parses_headers_threading_and_unicode() {
-        let raw = "From: =?UTF-8?Q?J=C3=BCrgen?= <jurgen@example.de>\r\n\
-To: Me <me@example.com>, other@example.com\r\n\
-Subject: Grüße\r\n\
-Date: Tue, 1 Dec 2026 10:00:00 +0000\r\n\
-Message-ID: <abc@example.de>\r\n\
-In-Reply-To: <parent@example.com>\r\n\
-References: <root@example.com> <parent@example.com>\r\n\
-X-Priority: 1\r\n\
-Content-Type: text/plain; charset=utf-8\r\n\r\n\
-> quoted line\r\n\
-Hallo! ünïcödé text that goes on. Ünïcödé repeated many times to exceed the snippet limit without splitting a multi-byte character in half ✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓✓\r\n";
-        let m = parse_message(&MessageParser::default(), raw.as_bytes(), &account(), "inbox", 9, 77, 0).unwrap();
-        assert_eq!(m.sender_name, "Jürgen");
-        assert_eq!(m.message_id, "<abc@example.de>");
-        assert_eq!(m.in_reply_to, "<parent@example.com>");
-        assert_eq!(m.references, "<root@example.com> <parent@example.com>");
-        assert!(m.to_addrs.contains("Me <me@example.com>"));
-        assert!(m.is_important);
-        assert_eq!(m.date_ts, 1796119200);
-        assert_eq!(m.id, "a:inbox:77:9");
-        assert!(!m.snippet.contains("quoted"));
-        assert!(m.snippet.chars().count() <= 140);
-    }
 }

@@ -3,7 +3,7 @@
 use crate::models::Account;
 use crate::oauth::Credential;
 use lettre::message::header::ContentType;
-use lettre::message::{Mailbox, Mailboxes};
+use lettre::message::{Attachment as MimeAttachment, Mailbox, Mailboxes, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{Message as MimeMessage, SmtpTransport, Transport};
 use rand::Rng;
@@ -24,7 +24,29 @@ pub struct Outgoing {
     pub in_reply_to: String,
     #[serde(default)]
     pub references: String,
+    /// Local files to attach.
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    /// Attachments of existing messages to include (forwarding).
+    #[serde(default)]
+    pub forward: Vec<ForwardRef>,
 }
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ForwardRef {
+    pub message_id: String,
+    pub index: u32,
+}
+
+/// An attachment ready to be put into a message.
+pub struct OutAttachment {
+    pub filename: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Most providers reject messages above 25–35 MB once encoded.
+pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 
 fn parse_list(field: &str, label: &str) -> Result<Option<Mailboxes>, String> {
     let trimmed = field.trim().trim_end_matches(',').trim();
@@ -46,7 +68,7 @@ pub fn new_message_id(email: &str) -> String {
 }
 
 /// Builds the RFC 5322 message. Returns it with its Message-ID.
-pub fn build(account: &Account, out: &Outgoing) -> Result<(MimeMessage, String), String> {
+pub fn build(account: &Account, out: &Outgoing, files: &[OutAttachment]) -> Result<(MimeMessage, String), String> {
     let from: Mailbox = if account.name.trim().is_empty() || account.name == account.email {
         account.email.parse()
     } else {
@@ -83,10 +105,17 @@ pub fn build(account: &Account, out: &Outgoing) -> Result<(MimeMessage, String),
         builder = builder.references(out.references.trim().to_string());
     }
 
-    let msg = builder
-        .header(ContentType::TEXT_PLAIN)
-        .body(out.body.clone())
-        .map_err(|e| format!("Could not build message: {}", e))?;
+    let msg = if files.is_empty() {
+        builder.header(ContentType::TEXT_PLAIN).body(out.body.clone())
+    } else {
+        let mut mixed = MultiPart::mixed().singlepart(SinglePart::plain(out.body.clone()));
+        for f in files {
+            let ct = ContentType::parse(&f.mime).unwrap_or(ContentType::parse("application/octet-stream").unwrap());
+            mixed = mixed.singlepart(MimeAttachment::new(f.filename.clone()).body(f.bytes.clone(), ct));
+        }
+        builder.multipart(mixed)
+    }
+    .map_err(|e| format!("Could not build message: {}", e))?;
     Ok((msg, message_id))
 }
 
@@ -150,7 +179,7 @@ mod tests {
             references: "<root@example.com> <orig@example.com>".into(),
             ..Default::default()
         };
-        let (msg, mid) = build(&account(), &out).unwrap();
+        let (msg, mid) = build(&account(), &out, &[]).unwrap();
         let raw = String::from_utf8(msg.formatted()).unwrap();
         assert!(raw.contains("In-Reply-To: <orig@example.com>"));
         assert!(raw.contains("References: <root@example.com> <orig@example.com>"));
@@ -163,8 +192,24 @@ mod tests {
     #[test]
     fn rejects_missing_or_bad_recipients() {
         let mut out = Outgoing { subject: "x".into(), body: "y".into(), ..Default::default() };
-        assert!(build(&account(), &out).is_err());
+        assert!(build(&account(), &out, &[]).is_err());
         out.to = "not an address".into();
-        assert!(build(&account(), &out).is_err());
+        assert!(build(&account(), &out, &[]).is_err());
+    }
+
+    #[test]
+    fn attachments_round_trip_through_parser() {
+        let out = Outgoing { to: "bob@example.com".into(), subject: "Files".into(), body: "See attached.".into(), ..Default::default() };
+        let files = [
+            OutAttachment { filename: "notes.txt".into(), mime: "text/plain".into(), bytes: b"hello".to_vec() },
+            OutAttachment { filename: "Résumé 2026.pdf".into(), mime: "application/pdf".into(), bytes: vec![0, 1, 2, 255] },
+        ];
+        let (msg, _) = build(&account(), &out, &files).unwrap();
+        let raw = msg.formatted();
+        let parsed = crate::parse::parse_message(&raw, &account(), "sent", 0, 0, 0).unwrap();
+        assert_eq!(parsed.message.body.trim(), "See attached.");
+        let names: Vec<_> = parsed.attachments.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(names, ["notes.txt", "Résumé 2026.pdf"]);
+        assert_eq!(crate::parse::attachment_bytes(&raw, 1).unwrap(), vec![0, 1, 2, 255]);
     }
 }

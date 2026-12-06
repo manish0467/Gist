@@ -9,6 +9,8 @@ pub mod engine;
 pub mod imap;
 pub mod models;
 pub mod oauth;
+pub mod parse;
+pub mod render;
 pub mod secrets;
 pub mod smtp;
 pub mod storage;

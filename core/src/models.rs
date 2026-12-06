@@ -75,6 +75,9 @@ pub struct Message {
     pub subject: String,
     pub snippet: String,
     pub body: String,
+    /// Original (unsanitized) HTML part, empty for plain-text mail.
+    pub body_html: String,
+    pub has_attachments: bool,
     pub date: String,
     pub date_ts: i64,
     pub folder: String,
@@ -82,6 +85,19 @@ pub struct Message {
     pub is_starred: bool,
     pub is_important: bool,
     pub summary: String,
+}
+
+/// Metadata of one MIME attachment. `idx` is its position in mail-parser's
+/// attachment list for the message's raw source.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Attachment {
+    pub idx: u32,
+    pub filename: String,
+    pub mime: String,
+    pub size: u64,
+    pub content_id: String,
+    /// Inline parts (images referenced from the HTML) are not listed as files.
+    pub inline: bool,
 }
 
 /// Logical folders shown in the UI, mapped per-account to real IMAP mailboxes.

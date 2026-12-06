@@ -5,6 +5,7 @@
 #include <QJsonValue>
 #include <QHash>
 #include <QSet>
+#include <QUrl>
 #include <QObject>
 #include <QString>
 #include <QVariantList>
@@ -76,6 +77,13 @@ public:
     Q_INVOKABLE void moveCurrentToInbox();
     Q_INVOKABLE void refresh();
 
+    // Reading
+    Q_INVOKABLE void loadRemoteImages();
+    Q_INVOKABLE void trustSenderImages();
+    Q_INVOKABLE void openAttachment(int index);
+    Q_INVOKABLE void saveAttachment(int index, const QUrl &destination);
+    Q_INVOKABLE static QString sizeLabel(qint64 bytes);
+
     // AI
     Q_INVOKABLE void primaryAction();
     Q_INVOKABLE void generateReply(const QString &tone);
@@ -83,6 +91,9 @@ public:
 
     // Compose. Each returns an error message, or "" on success.
     Q_INVOKABLE QVariantMap replyContext(bool replyAll) const;
+    Q_INVOKABLE QVariantMap forwardContext() const;
+    // Splits a mailto: link into to/cc/subject/body.
+    Q_INVOKABLE static QVariantMap parseMailto(const QString &link);
     Q_INVOKABLE QString sendMail(const QVariantMap &mail);
 
     // Accounts & settings. Return an error message, or "".
@@ -128,6 +139,7 @@ private:
     void reloadThreads(const QString &keepId = {});
     void reloadCounts();
     void loadCurrentAi();
+    void loadDetail(bool allowRemote = false);
     void setStatus(const QString &msg);
     QString currentId() const;
     void moveCurrent(const char *method, const QString &folder, const QString &status);
@@ -140,6 +152,7 @@ private:
     int m_selectedThreadIndex = -1;
     QVariantList m_accounts;
     QVariantList m_threads;
+    QVariantMap m_detail; // body, html, attachments of the selected message
     int m_unread = 0;
     int m_starred = 0;
 
