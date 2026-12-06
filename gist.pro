@@ -4,6 +4,10 @@ CONFIG += c++17 release
 TARGET = gist
 TEMPLATE = app
 
+# Release version (bin/bump-version keeps Cargo.toml and PKGBUILD in step).
+VERSION = 0.2.0
+DEFINES += GIST_VERSION=\\\"$$VERSION\\\"
+
 INCLUDEPATH += core/include
 # Link the Rust core statically so the installed binary is self-contained.
 LIBS += $$PWD/core/target/release/libgist_core.a -ldbus-1 -lssl -lcrypto -lpthread -ldl -lm

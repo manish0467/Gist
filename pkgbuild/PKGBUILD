@@ -31,4 +31,5 @@ package() {
   install -Dm755 build/gist "$pkgdir/usr/bin/gist"
   install -Dm644 pkgbuild/gist.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/gist.svg"
   install -Dm644 pkgbuild/gist.desktop "$pkgdir/usr/share/applications/gist.desktop"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

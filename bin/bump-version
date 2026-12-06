@@ -1,0 +1,12 @@
+#!/bin/sh
+# Sets the release version everywhere it is recorded: bin/bump-version 0.3.0
+set -eu
+[ $# -eq 1 ] || { echo "usage: $0 X.Y.Z" >&2; exit 2; }
+echo "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "not a version: $1" >&2; exit 2; }
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+sed -i "0,/^version = \".*\"/s//version = \"$1\"/" "$ROOT/core/Cargo.toml"
+sed -i "s/^VERSION = .*/VERSION = $1/" "$ROOT/gist.pro"
+sed -i "s/^pkgver=.*/pkgver=$1/; s/^pkgrel=.*/pkgrel=1/" "$ROOT/pkgbuild/PKGBUILD"
+(cd "$ROOT/core" && cargo update -p gist-core --offline -q 2>/dev/null || cargo generate-lockfile -q)
+grep -q "^## $1" "$ROOT/CHANGELOG.md" 2>/dev/null || echo "Remember to add a '## $1' section to CHANGELOG.md"
+echo "Version set to $1"

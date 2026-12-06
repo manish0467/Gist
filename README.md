@@ -115,3 +115,7 @@ pkgbuild/        Arch packaging
 
 Data lives in `~/.local/share/gist/gist.db`. Set `GIST_DATA_DIR` to use
 another directory.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

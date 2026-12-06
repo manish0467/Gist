@@ -14,7 +14,7 @@
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setApplicationName("gist");
-    app.setApplicationVersion("0.2.0");
+    app.setApplicationVersion(QStringLiteral(GIST_VERSION));
 
     // Match Wayland app_id and desktop entry icon
     app.setDesktopFileName("gist");
