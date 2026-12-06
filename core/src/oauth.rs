@@ -223,7 +223,8 @@ pub fn parse_redirect(request_line: &str, expected_state: &str) -> Result<Option
 
 fn token_request(p: &Provider, form: &[(&str, String)], old_refresh: &str) -> Result<TokenSet, String> {
     let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let resp = ureq::post(p.token_url)
+    let resp = crate::http::agent(Duration::from_secs(10), Duration::from_secs(30))?
+        .post(p.token_url)
         .timeout(Duration::from_secs(30))
         .send_form(&pairs);
     let json: serde_json::Value = match resp {

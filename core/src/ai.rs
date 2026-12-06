@@ -122,10 +122,7 @@ pub fn run(cfg: &AiConfig, system: &str, user: &str, on_delta: &mut dyn FnMut(&s
     if cfg.provider != "ollama" && cfg.api_key.is_empty() {
         return Err(format!("No API key set for {}. Add one in Settings → AI.", cfg.provider));
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(300))
-        .build();
+    let agent = crate::http::agent(Duration::from_secs(10), Duration::from_secs(300))?;
 
     let (req, body, kind) = match cfg.provider.as_str() {
         "ollama" => (

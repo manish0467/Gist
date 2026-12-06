@@ -6,6 +6,7 @@
 
 pub mod ai;
 pub mod engine;
+pub mod http;
 pub mod imap;
 pub mod models;
 pub mod oauth;
