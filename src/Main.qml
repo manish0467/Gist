@@ -3,6 +3,8 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Dialogs
 import QtQuick.Layouts
+import QtQuick.Shapes
+import QtQuick.Templates as T
 import QtCore
 
 ApplicationWindow {
@@ -12,11 +14,37 @@ ApplicationWindow {
     minimumWidth: 860
     minimumHeight: 540
     visible: true
-    title: qsTr("Gist — Fast AI-Augmented Email")
-    color: "#121316"
+    title: qsTr("Gist")
+    color: canvas
 
-    Material.theme: Material.Dark
+    // ------------------------------------------------------------- palette
+    // Every colour comes from the Omarchy theme (theme/colors.toml), so Gist
+    // looks like it shipped with whatever theme is active, light or dark.
+    function mix(a, b, t) {
+        return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1)
+    }
+    readonly property color canvas: theme.colors.background
+    readonly property color rail: theme.colors.dark_background
+    readonly property color sunk: theme.colors.darker_background
+    readonly property color raised: theme.colors.lighter_background
+    readonly property color ink: theme.colors.foreground
+    readonly property color strong: theme.colors.bright_foreground
+    readonly property color selected: theme.colors.selection
+    readonly property color danger: theme.colors.red
+    // Derived tones keep the same contrast on every theme.
+    readonly property color dim: mix(ink, canvas, 0.34)
+    readonly property color faint: mix(ink, canvas, 0.52)
+    readonly property color line: mix(ink, canvas, 0.86)
+    readonly property color hover: mix(ink, canvas, 0.94)
+    readonly property color well: theme.light ? canvas : sunk   // text inputs
+    readonly property int corner: theme.radius
+    readonly property int smallCorner: Math.min(theme.radius, 5)
+
+    Material.theme: theme.light ? Material.Light : Material.Dark
     Material.accent: theme.accent
+    Material.primary: theme.accent
+    Material.background: canvas
+    Material.foreground: ink
     Material.roundedScale: theme.radius
 
     // Single-key shortcuts must never fire while the user is typing or a dialog is open.
@@ -24,13 +52,47 @@ ApplicationWindow {
     readonly property bool modalOpen: composeDialog.visible || accountDialog.visible || settingsDialog.visible || helpDialog.visible
     readonly property bool keysEnabled: !typing && !modalOpen
     readonly property bool hasThread: backend.currentThread.id !== undefined
-    readonly property color dialogColor: "#1d1e23"
+    readonly property bool inArchiveOrTrash: backend.activeFolder === "archive" || backend.activeFolder === "trash"
     property bool showPlain: false
 
     function openLink(link) {
         if (link.toLowerCase().startsWith("mailto:")) composeDialog.openMailto(link)
         else Qt.openUrlExternally(link)
     }
+
+    function escapeHtml(text) {
+        return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    }
+
+    // The status line's hints run the same actions as their keys.
+    function runKey(key) {
+        switch (key) {
+        case "Space": backend.primaryAction(); break
+        case "R": composeDialog.openReply(false, ""); break
+        case "A": composeDialog.openReply(true, ""); break
+        case "F": composeDialog.openForward(); break
+        case "E": backend.archiveCurrent(); break
+        case "I": backend.moveCurrentToInbox(); break
+        case "#": backend.deleteCurrent(); break
+        case "U": backend.toggleReadCurrent(); break
+        case "?": helpDialog.open(); break
+        }
+    }
+
+    // 24-unit line icons, drawn rather than borrowed from an emoji font.
+    readonly property var icons: ({
+        "inbox": "M3.5 13.5h4.75l1.5 2.5h4.5l1.5-2.5h4.75 M3.5 13.5 6 5.5h12l2.5 8v5h-17z",
+        "starred": "M12 3.8l2.5 5.1 5.6.8-4.05 3.95.95 5.6L12 16.6l-5 2.65.95-5.6L3.9 9.7l5.6-.8z",
+        "sent": "M20.5 3.5 3.5 10.5l7 3 3 7z M10.5 13.5l10-10",
+        "archive": "M3.5 4.5h17v4h-17z M5 8.5v11h14v-11 M10 12.5h4",
+        "trash": "M4 6.5h16 M9.5 6.5V4h5v2.5 M6 6.5l1 13.5h10l1-13.5 M10 10.5v6 M14 10.5v6",
+        "compose": "M4 20h3.5L19 8.5 15.5 5 4 16.5z M13 7.5l3.5 3.5",
+        "settings": "M4 7h9 M17 7h3 M4 17h3 M11 17h9 M15 5v4 M9 15v4",
+        "search": "M10.5 16.5a6 6 0 1 0 0-12 6 6 0 0 0 0 12z M15 15l5 5",
+        "clip": "M15.5 7 8.6 13.9a1.8 1.8 0 0 0 2.55 2.55l7.1-7.1a3.6 3.6 0 0 0-5.1-5.1L6 11.4a5.4 5.4 0 0 0 7.65 7.65L19.5 13",
+        "save": "M12 4v11 M7.5 10.5 12 15l4.5-4.5 M5 19.5h14",
+        "close": "M6 6l12 12 M18 6 6 18"
+    })
 
     FileDialog {
         id: saveAttachmentDialog
@@ -84,148 +146,318 @@ ApplicationWindow {
         }
     }
 
-    component Kbd: Rectangle {
-        property alias text: kbdLabel.text
-        implicitWidth: Math.max(18, kbdLabel.implicitWidth + 8); implicitHeight: 18; radius: 3; color: "#2c2e35"
-        Text { id: kbdLabel; anchors.centerIn: parent; font.pixelSize: 10; color: "#ffffff" }
+    // ---------------------------------------------------------- components
+    component Glyph: Shape {
+        id: glyph
+        property string d
+        property color tint: win.dim
+        property color fill: "transparent"
+        property real size: 16
+        implicitWidth: size
+        implicitHeight: size
+        preferredRendererType: Shape.CurveRenderer
+        ShapePath {
+            strokeColor: glyph.tint
+            fillColor: glyph.fill
+            strokeWidth: 1.5
+            capStyle: ShapePath.RoundCap
+            joinStyle: ShapePath.RoundJoin
+            scale: Qt.size(glyph.size / 24, glyph.size / 24)
+            PathSvg { path: glyph.d }
+        }
     }
 
-    component SectionLabel: Text {
-        font.pixelSize: 11; font.bold: true; color: "#8a8f9d"; font.capitalization: Font.AllUppercase
+    component Kbd: Rectangle {
+        property alias text: kbdLabel.text
+        implicitWidth: Math.max(18, kbdLabel.implicitWidth + 10)
+        implicitHeight: 18
+        radius: win.smallCorner
+        color: win.raised
+        border.color: win.line
+        Text {
+            id: kbdLabel
+            anchors.centerIn: parent
+            font.family: "IBM Plex Mono"
+            font.pixelSize: 11
+            color: win.ink
+        }
+    }
+
+    component IconButton: T.AbstractButton {
+        id: iconButton
+        property string d
+        property string tip
+        property real size: 16
+        property color tint: hovered ? win.strong : win.dim
+        property color fill: "transparent"
+        implicitWidth: 28
+        implicitHeight: 28
+        background: Rectangle {
+            radius: win.smallCorner
+            color: iconButton.hovered || iconButton.down ? win.hover : "transparent"
+            border.color: iconButton.visualFocus ? theme.accent : "transparent"
+        }
+        contentItem: Item {
+            Glyph { anchors.centerIn: parent; d: iconButton.d; size: iconButton.size; tint: iconButton.tint; fill: iconButton.fill }
+        }
+        ToolTip.visible: hovered && tip.length > 0
+        ToolTip.text: tip
+        ToolTip.delay: 400
+    }
+
+    // A quiet text button: the default for secondary actions.
+    component Link: T.AbstractButton {
+        id: link
+        property color tint: win.dim
+        implicitWidth: linkLabel.implicitWidth + 14
+        implicitHeight: 26
+        opacity: enabled ? 1 : 0.45
+        contentItem: Text {
+            id: linkLabel
+            text: link.text
+            font.pixelSize: 12
+            color: link.hovered ? win.strong : link.tint
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            radius: win.smallCorner
+            color: link.hovered || link.down ? win.hover : "transparent"
+            border.color: link.visualFocus ? theme.accent : "transparent"
+        }
+    }
+
+    // Buttons in dialogs: highlighted is the one primary action, flat has no outline.
+    component Btn: T.Button {
+        id: btn
+        implicitWidth: Math.max(72, btnLabel.implicitWidth + 28)
+        implicitHeight: 34
+        opacity: enabled ? 1 : 0.5
+        contentItem: Text {
+            id: btnLabel
+            text: btn.text
+            font.pixelSize: 13
+            font.weight: btn.highlighted ? Font.DemiBold : Font.Medium
+            color: btn.highlighted ? theme.accentForeground : btn.hovered ? win.strong : win.ink
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            radius: win.smallCorner
+            color: btn.highlighted ? (btn.down ? Qt.darker(theme.accent, 1.12) : theme.accent)
+                 : btn.hovered || btn.down ? win.hover : "transparent"
+            border.width: btn.visualFocus ? 2 : 1
+            border.color: btn.visualFocus ? (btn.highlighted ? win.strong : theme.accent)
+                        : btn.highlighted || btn.flat ? "transparent" : win.line
+        }
+    }
+
+    component Field: T.TextField {
+        id: field
+        implicitWidth: 200
+        implicitHeight: 34
+        leftPadding: 10
+        rightPadding: 10
+        font.pixelSize: 13
+        color: win.strong
+        selectionColor: win.selected
+        selectedTextColor: win.strong
+        placeholderTextColor: win.faint
+        selectByMouse: true
+        verticalAlignment: TextInput.AlignVCenter
+        Text {
+            x: field.leftPadding
+            width: field.width - field.leftPadding - field.rightPadding
+            height: field.height
+            verticalAlignment: Text.AlignVCenter
+            visible: field.text.length === 0 && field.preeditText.length === 0
+            text: field.placeholderText
+            color: field.placeholderTextColor
+            font: field.font
+            elide: Text.ElideRight
+        }
+        background: Rectangle {
+            radius: win.smallCorner
+            color: win.well
+            border.color: field.activeFocus ? theme.accent : win.line
+        }
+    }
+
+    component Area: T.TextArea {
+        id: area
+        padding: 12
+        font.pixelSize: 13
+        color: win.strong
+        selectionColor: win.selected
+        selectedTextColor: win.strong
+        wrapMode: Text.Wrap
+        selectByMouse: true
+        Text {
+            x: area.leftPadding
+            y: area.topPadding
+            width: area.width - area.leftPadding - area.rightPadding
+            visible: area.text.length === 0 && area.preeditText.length === 0
+            text: area.placeholderText
+            color: win.faint
+            font: area.font
+            wrapMode: Text.Wrap
+        }
+        background: Rectangle {
+            radius: win.smallCorner
+            color: win.well
+            border.color: area.activeFocus ? theme.accent : win.line
+        }
+    }
+
+    component Sheet: Dialog {
+        id: sheet
+        anchors.centerIn: parent
+        modal: true
+        padding: 20
+        topPadding: 4
+        Material.background: win.canvas
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, theme.light ? 0.25 : 0.55) }
+        background: Rectangle { color: win.canvas; radius: win.corner; border.color: win.line }
+        header: Text {
+            text: sheet.title
+            leftPadding: 20
+            topPadding: 18
+            bottomPadding: 10
+            font.pixelSize: 16
+            font.weight: Font.DemiBold
+            color: win.strong
+        }
+    }
+
+    // Material's combo box, sized to sit in a row of Fields.
+    component Choice: ComboBox {
+        implicitHeight: 36
+        topInset: 0
+        bottomInset: 0
+        font.pixelSize: 13
+        Material.containerStyle: Material.Outlined
     }
 
     component ErrorText: Text {
         Layout.fillWidth: true
         visible: text.length > 0
-        color: "#ff6b6b"
+        color: win.danger
         font.pixelSize: 12
         wrapMode: Text.Wrap
     }
 
-    Item {
+    component Rule: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: 1
+        color: win.line
+    }
+
+    // ---------------------------------------------------------------- layout
+    ColumnLayout {
         anchors.fill: parent
+        spacing: 0
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
 
         RowLayout {
-            anchors.fill: parent
+            Layout.fillWidth: true
+            Layout.fillHeight: true
             spacing: 0
 
             // ---------------------------------------------------------- sidebar
             Rectangle {
-                Layout.preferredWidth: 220
+                Layout.preferredWidth: 204
                 Layout.fillHeight: true
-                color: "#17181c"
+                color: win.rail
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 14
-                    spacing: 14
+                    anchors.margins: 12
+                    anchors.topMargin: 10
+                    spacing: 0
 
                     RowLayout {
-                        spacing: 8
-                        Rectangle {
-                            width: 28; height: 28; radius: 7; color: theme.accent
-                            Text { anchors.centerIn: parent; text: "G"; font.bold: true; font.pixelSize: 16; color: theme.accentForeground }
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 8
+                        Text {
+                            Layout.fillWidth: true
+                            text: "Gist"
+                            font.pixelSize: 17
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: -0.2
+                            color: win.strong
                         }
-                        Text { text: "Gist"; font.bold: true; font.pixelSize: 18; color: "#ffffff" }
-                        Item { Layout.fillWidth: true }
-                        ToolButton {
-                            text: "⚙"
-                            font.pixelSize: 15
-                            ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Settings (Ctrl+,)")
-                            onClicked: settingsDialog.open()
-                        }
+                        IconButton { d: win.icons.settings; tip: qsTr("Settings (Ctrl+,)"); onClicked: settingsDialog.open() }
                     }
 
-                    Button {
+                    T.AbstractButton {
+                        id: composeButton
                         Layout.fillWidth: true
-                        text: qsTr("＋ Compose")
-                        highlighted: true
+                        Layout.topMargin: 14
+                        implicitHeight: 34
                         enabled: backend.hasAccounts
-                        Material.background: theme.accent
-                        Material.foreground: theme.accentForeground
+                        opacity: enabled ? 1 : 0.5
                         onClicked: composeDialog.openNew()
+                        background: Rectangle {
+                            radius: win.smallCorner
+                            color: composeButton.hovered ? win.hover : "transparent"
+                            border.color: composeButton.visualFocus ? theme.accent : win.line
+                        }
+                        contentItem: RowLayout {
+                            spacing: 10
+                            Item { implicitWidth: 0 }
+                            Glyph { d: win.icons.compose; tint: theme.accent }
+                            Text { Layout.fillWidth: true; text: qsTr("New message"); color: win.strong; font.weight: Font.Medium }
+                            Kbd { text: "C" }
+                            Item { implicitWidth: 0 }
+                        }
                     }
 
                     ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 4
+                        Layout.topMargin: 14
+                        spacing: 1
 
                         Repeater {
                             model: [
-                                { "id": "inbox", "name": qsTr("Inbox"), "icon": "📥", "count": backend.unreadCount },
-                                { "id": "starred", "name": qsTr("Starred"), "icon": "⭐", "count": backend.starredCount },
-                                { "id": "sent", "name": qsTr("Sent"), "icon": "📤", "count": 0 },
-                                { "id": "archive", "name": qsTr("Archive"), "icon": "🗄️", "count": 0 },
-                                { "id": "trash", "name": qsTr("Trash"), "icon": "🗑️", "count": 0 }
+                                { "id": "inbox", "name": qsTr("Inbox"), "count": backend.unreadCount },
+                                { "id": "starred", "name": qsTr("Starred"), "count": backend.starredCount },
+                                { "id": "sent", "name": qsTr("Sent"), "count": 0 },
+                                { "id": "archive", "name": qsTr("Archive"), "count": 0 },
+                                { "id": "trash", "name": qsTr("Trash"), "count": 0 }
                             ]
 
-                            delegate: Rectangle {
+                            delegate: T.AbstractButton {
+                                id: folderButton
                                 required property var modelData
+                                readonly property bool active: backend.activeFolder === modelData.id
                                 Layout.fillWidth: true
-                                height: 36
-                                radius: 6
-                                color: backend.activeFolder === modelData.id ? Qt.rgba(1, 1, 1, 0.08)
-                                       : folderMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.03) : "transparent"
-
-                                RowLayout {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 10
-                                    anchors.rightMargin: 10
+                                implicitHeight: 32
+                                onClicked: backend.selectFolder(modelData.id)
+                                background: Rectangle {
+                                    radius: win.smallCorner
+                                    color: folderButton.active ? win.selected : folderButton.hovered ? win.hover : "transparent"
+                                    border.color: folderButton.visualFocus ? theme.accent : "transparent"
+                                }
+                                contentItem: RowLayout {
                                     spacing: 10
-                                    Text { text: modelData.icon; font.pixelSize: 14 }
+                                    Item { implicitWidth: 0 }
+                                    Glyph { d: win.icons[folderButton.modelData.id]; tint: folderButton.active ? theme.accent : win.dim }
                                     Text {
                                         Layout.fillWidth: true
-                                        text: modelData.name
-                                        font.pixelSize: 13
-                                        font.weight: backend.activeFolder === modelData.id ? Font.DemiBold : Font.Normal
-                                        color: backend.activeFolder === modelData.id ? "#ffffff" : "#a0a4b0"
+                                        text: folderButton.modelData.name
+                                        font.weight: folderButton.active ? Font.DemiBold : Font.Normal
+                                        color: folderButton.active ? win.strong : win.ink
                                     }
-                                    Rectangle {
-                                        visible: modelData.count > 0
-                                        width: Math.max(18, countText.contentWidth + 8); height: 18; radius: 9
-                                        color: theme.accent
-                                        Text {
-                                            id: countText
-                                            anchors.centerIn: parent
-                                            text: modelData.count
-                                            font.pixelSize: 11; font.bold: true
-                                            color: theme.accentForeground
-                                        }
+                                    Text {
+                                        visible: folderButton.modelData.count > 0
+                                        text: folderButton.modelData.count
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
+                                        font.features: { "tnum": 1 }
+                                        color: folderButton.modelData.id === "inbox" ? theme.accent : win.dim
                                     }
-                                }
-                                MouseArea {
-                                    id: folderMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: backend.selectFolder(modelData.id)
-                                }
-                            }
-                        }
-                    }
-
-                    // Accounts
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-                        visible: backend.hasAccounts
-                        SectionLabel { text: qsTr("Accounts") }
-                        Repeater {
-                            model: backend.accounts
-                            delegate: RowLayout {
-                                required property var modelData
-                                Layout.fillWidth: true
-                                spacing: 8
-                                Rectangle { width: 8; height: 8; radius: 4; color: modelData.color || theme.accent }
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: modelData.email
-                                    font.pixelSize: 11
-                                    color: "#a0a4b0"
-                                    elide: Text.ElideRight
+                                    Item { implicitWidth: 0 }
                                 }
                             }
                         }
@@ -233,101 +465,63 @@ ApplicationWindow {
 
                     Item { Layout.fillHeight: true }
 
-                    Rectangle {
+                    // Accounts, coloured as their messages are in the list.
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: statusText.implicitHeight + 16
-                        radius: 6
-                        color: Qt.rgba(1, 1, 1, 0.04)
-                        border.color: backend.isSyncing ? theme.accent : "transparent"
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.margins: 8
-                            spacing: 8
-                            BusyIndicator {
-                                running: backend.isSyncing || backend.isSending
-                                visible: running
-                                Layout.preferredWidth: 16; Layout.preferredHeight: 16
-                            }
-                            Text {
-                                id: statusText
+                        Layout.leftMargin: 8
+                        spacing: 6
+                        visible: backend.hasAccounts
+                        Repeater {
+                            model: backend.accounts
+                            delegate: RowLayout {
+                                required property var modelData
                                 Layout.fillWidth: true
-                                text: backend.statusMessage || qsTr("Ready")
-                                font.pixelSize: 10
-                                color: "#8a8f9d"
-                                wrapMode: Text.Wrap
-                                maximumLineCount: 3
-                                elide: Text.ElideRight
+                                spacing: 8
+                                Rectangle { width: 6; height: 6; radius: 3; color: modelData.color || theme.accent }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: modelData.email
+                                    font.pixelSize: 12
+                                    color: win.dim
+                                    elide: Text.ElideRight
+                                }
                             }
                         }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 32
-                        radius: 6
-                        color: Qt.rgba(1, 1, 1, 0.04)
-                        RowLayout {
-                            anchors.centerIn: parent
-                            spacing: 6
-                            Text { text: qsTr("Press"); font.pixelSize: 11; color: "#777c88" }
-                            Kbd { text: "?" }
-                            Text { text: qsTr("for shortcuts"); font.pixelSize: 11; color: "#777c88" }
-                        }
-                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: helpDialog.open() }
                     }
                 }
             }
 
-            Rectangle { width: 1; Layout.fillHeight: true; color: "#24262c" }
+            Rectangle { width: 1; Layout.fillHeight: true; color: win.line }
 
             // ------------------------------------------------------ thread list
             Rectangle {
                 Layout.preferredWidth: 340
                 Layout.fillHeight: true
-                color: "#1a1b20"
+                color: win.rail
 
                 ColumnLayout {
                     anchors.fill: parent
                     spacing: 0
 
-                    Item {
+                    Field {
+                        id: searchInput
                         Layout.fillWidth: true
-                        height: 56
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 12
-                            anchors.rightMargin: 12
-                            spacing: 8
-                            TextField {
-                                id: searchInput
-                                Layout.fillWidth: true
-                                placeholderText: qsTr("Search emails (/)...")
-                                font.pixelSize: 13
-                                color: "#ffffff"
-                                selectByMouse: true
-                                background: Rectangle {
-                                    radius: 6
-                                    color: "#24262d"
-                                    border.color: searchInput.activeFocus ? theme.accent : "#2f323c"
-                                }
-                                onTextChanged: searchDebounce.restart()
-                                Keys.onReturnPressed: threadListView.forceActiveFocus()
-                                Keys.onDownPressed: threadListView.forceActiveFocus()
-                                Timer { id: searchDebounce; interval: 180; onTriggered: backend.searchQuery = searchInput.text }
-                            }
-                            ToolButton {
-                                text: "↻"
-                                font.pixelSize: 15
-                                enabled: !backend.isSyncing
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Sync now (Ctrl+R)")
-                                onClicked: backend.refresh()
-                            }
+                        Layout.margins: 10
+                        leftPadding: 32
+                        placeholderText: qsTr("Search mail")
+                        onTextChanged: searchDebounce.restart()
+                        Keys.onReturnPressed: threadListView.forceActiveFocus()
+                        Keys.onDownPressed: threadListView.forceActiveFocus()
+                        Timer { id: searchDebounce; interval: 180; onTriggered: backend.searchQuery = searchInput.text }
+                        Glyph { x: 10; anchors.verticalCenter: parent.verticalCenter; d: win.icons.search; size: 15; tint: win.faint }
+                        Kbd {
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: !searchInput.activeFocus && searchInput.text.length === 0
+                            text: "/"
                         }
                     }
-
-                    Rectangle { Layout.fillWidth: true; height: 1; color: "#24262c" }
 
                     ListView {
                         id: threadListView
@@ -345,53 +539,65 @@ ApplicationWindow {
                             id: threadDelegate
                             required property var modelData
                             required property int index
+                            readonly property bool current: ListView.isCurrentItem
+                            readonly property bool unread: modelData.isUnread
                             width: ListView.view.width
-                            height: 84
-                            color: ListView.isCurrentItem ? Qt.rgba(1, 1, 1, 0.08)
-                                   : delegateMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.03) : "transparent"
+                            height: 76
+                            color: current ? win.selected : delegateMouse.containsMouse ? win.hover : "transparent"
 
+                            // With several accounts, the left edge says which one a message came to.
                             Rectangle {
-                                anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
-                                width: 3
-                                color: modelData.accountColor || theme.accent
-                                opacity: threadDelegate.ListView.isCurrentItem ? 1 : (backend.accounts.length > 1 ? 0.5 : 0)
+                                visible: backend.accounts.length > 1
+                                width: 2
+                                height: parent.height
+                                color: threadDelegate.modelData.accountColor || theme.accent
+                            }
+                            Rectangle {
+                                visible: threadDelegate.unread
+                                x: 9; y: 18
+                                width: 6; height: 6; radius: 3
+                                color: theme.accent
                             }
 
                             ColumnLayout {
                                 anchors.fill: parent
-                                anchors.margins: 10
-                                anchors.leftMargin: 14
-                                spacing: 3
+                                anchors.leftMargin: 22
+                                anchors.rightMargin: 14
+                                anchors.topMargin: 10
+                                anchors.bottomMargin: 10
+                                spacing: 2
 
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 6
-                                    Rectangle { width: 8; height: 8; radius: 4; color: theme.accent; visible: modelData.isUnread }
                                     Text {
                                         Layout.fillWidth: true
-                                        text: backend.activeFolder === "sent" ? qsTr("To: %1").arg(modelData.to) : modelData.senderName
-                                        font.bold: modelData.isUnread
-                                        font.pixelSize: 13
-                                        color: "#ffffff"
+                                        text: backend.activeFolder === "sent" ? qsTr("To: %1").arg(threadDelegate.modelData.to) : threadDelegate.modelData.senderName
+                                        font.weight: threadDelegate.unread ? Font.DemiBold : Font.Medium
+                                        color: win.strong
                                         elide: Text.ElideRight
                                     }
-                                    Text { text: "📎"; visible: modelData.hasAttachments; font.pixelSize: 11 }
-                                    Text { text: "★"; visible: modelData.isStarred; color: theme.accent; font.pixelSize: 11 }
-                                    Text { text: modelData.date; font.pixelSize: 11; color: "#7e8391" }
+                                    Glyph { visible: threadDelegate.modelData.hasAttachments; d: win.icons.clip; size: 13; tint: win.faint }
+                                    Glyph { visible: threadDelegate.modelData.isStarred; d: win.icons.starred; size: 13; tint: theme.accent; fill: theme.accent }
+                                    Text {
+                                        text: threadDelegate.modelData.date
+                                        font.pixelSize: 12
+                                        font.features: { "tnum": 1 }
+                                        color: threadDelegate.unread ? win.ink : win.faint
+                                    }
                                 }
                                 Text {
                                     Layout.fillWidth: true
-                                    text: modelData.subject
-                                    font.bold: modelData.isUnread
-                                    font.pixelSize: 12
-                                    color: modelData.isUnread ? "#f0f2f5" : "#c4c8d4"
+                                    text: threadDelegate.modelData.subject
+                                    font.weight: threadDelegate.unread ? Font.DemiBold : Font.Normal
+                                    color: threadDelegate.unread ? win.strong : win.ink
                                     elide: Text.ElideRight
                                 }
                                 Text {
                                     Layout.fillWidth: true
-                                    text: modelData.snippet
-                                    font.pixelSize: 11
-                                    color: "#7e8391"
+                                    text: threadDelegate.modelData.snippet
+                                    font.pixelSize: 12
+                                    color: win.dim
                                     elide: Text.ElideRight
                                 }
                             }
@@ -400,7 +606,6 @@ ApplicationWindow {
                                 id: delegateMouse
                                 anchors.fill: parent
                                 hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
                                 onClicked: { threadListView.forceActiveFocus(); backend.selectThread(threadDelegate.index) }
                             }
                         }
@@ -411,26 +616,23 @@ ApplicationWindow {
                         ColumnLayout {
                             anchors.centerIn: parent
                             width: parent.width - 48
-                            spacing: 12
+                            spacing: 14
                             visible: threadListView.count === 0
                             Text {
                                 Layout.fillWidth: true
                                 horizontalAlignment: Text.AlignHCenter
                                 wrapMode: Text.Wrap
-                                color: "#7e8391"
-                                font.pixelSize: 13
+                                color: win.dim
                                 text: !backend.hasAccounts ? qsTr("Connect an email account to get started.")
                                       : backend.searchQuery.length > 0 ? qsTr("No messages match “%1”.").arg(backend.searchQuery)
                                       : backend.isSyncing ? qsTr("Syncing…")
                                       : qsTr("Nothing here.")
                             }
-                            Button {
+                            Btn {
                                 Layout.alignment: Qt.AlignHCenter
                                 visible: !backend.hasAccounts
                                 text: qsTr("Add account")
                                 highlighted: true
-                                Material.background: theme.accent
-                                Material.foreground: theme.accentForeground
                                 onClicked: accountDialog.openNew()
                             }
                         }
@@ -438,452 +640,435 @@ ApplicationWindow {
                 }
             }
 
-            Rectangle { width: 1; Layout.fillHeight: true; color: "#24262c" }
+            Rectangle { width: 1; Layout.fillHeight: true; color: win.line }
 
-            // ------------------------------------------------ reading pane + AI
-            Rectangle {
+            // ------------------------------------------------------ reading pane
+            Flickable {
+                id: reader
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                color: "#131417"
+                contentWidth: width
+                contentHeight: contentCol.height + 72
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                Connections {
+                    target: backend
+                    function onCurrentThreadChanged() { reader.contentY = 0 }
+                }
 
                 ColumnLayout {
-                    anchors.fill: parent
+                    id: contentCol
+                    // A reading measure of about 75 characters, set from the left like a letter.
+                    x: Math.max(28, Math.min(56, (reader.width - width) / 2))
+                    y: 36
+                    width: Math.min(reader.width - 56, 600)
                     spacing: 0
+                    visible: win.hasThread
 
-                    Rectangle {
+                    RowLayout {
                         Layout.fillWidth: true
-                        height: 56
-                        color: "#18191e"
+                        spacing: 12
+                        TextEdit {
+                            Layout.fillWidth: true
+                            text: backend.currentThread.subject || ""
+                            font.pixelSize: 24
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: -0.3
+                            color: win.strong
+                            wrapMode: Text.Wrap
+                            readOnly: true
+                            selectByMouse: true
+                            selectionColor: win.selected
+                            selectedTextColor: win.strong
+                            activeFocusOnPress: false
+                        }
+                        IconButton {
+                            Layout.alignment: Qt.AlignTop
+                            readonly property bool on: backend.currentThread.isStarred === true
+                            d: win.icons.starred
+                            size: 18
+                            tint: on ? theme.accent : hovered ? win.strong : win.faint
+                            fill: on ? theme.accent : "transparent"
+                            tip: on ? qsTr("Unstar (S)") : qsTr("Star (S)")
+                            onClicked: backend.toggleStarCurrent()
+                        }
+                    }
 
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 16
-                            anchors.rightMargin: 16
-                            spacing: 8
-                            enabled: win.hasThread
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 14
+                        spacing: 8
+                        Text {
+                            text: backend.currentThread.senderName || ""
+                            font.pixelSize: 14
+                            font.weight: Font.DemiBold
+                            color: win.strong
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: backend.currentThread.senderEmail || ""
+                            color: win.dim
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            text: backend.currentThread.dateFull || ""
+                            font.pixelSize: 12
+                            font.features: { "tnum": 1 }
+                            color: win.dim
+                        }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 3
+                        text: qsTr("To %1").arg(backend.currentThread.to || "")
+                              + (backend.currentThread.cc ? "    " + qsTr("Cc %1").arg(backend.currentThread.cc) : "")
+                        font.pixelSize: 12
+                        color: win.dim
+                        elide: Text.ElideRight
+                    }
 
-                            Button {
-                                text: qsTr("⚡ Gist")
-                                highlighted: true
-                                Material.background: theme.accent
-                                Material.foreground: theme.accentForeground
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Get the gist (Space)")
-                                onClicked: backend.primaryAction()
-                            }
-                            ToolButton {
-                                text: "↩"
-                                font.pixelSize: 17
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Reply (R)")
-                                onClicked: composeDialog.openReply(false, "")
-                            }
-                            ToolButton {
-                                text: "⇇"
-                                font.pixelSize: 17
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Reply all (A)")
-                                onClicked: composeDialog.openReply(true, "")
-                            }
-                            ToolButton {
-                                text: "↪"
-                                font.pixelSize: 17
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Forward (F)")
-                                onClicked: composeDialog.openForward()
-                            }
-                            ToolButton {
-                                readonly property bool back: backend.activeFolder === "archive" || backend.activeFolder === "trash"
-                                text: back ? "📥" : "🗄️"
-                                font.pixelSize: 15
-                                ToolTip.visible: hovered
-                                ToolTip.text: back ? qsTr("Move to Inbox (I)") : qsTr("Archive (E)")
-                                onClicked: back ? backend.moveCurrentToInbox() : backend.archiveCurrent()
-                            }
-                            ToolButton {
-                                text: "🗑️"
-                                font.pixelSize: 15
-                                ToolTip.visible: hovered
-                                ToolTip.text: backend.activeFolder === "trash" ? qsTr("Delete forever (#)") : qsTr("Delete (#)")
-                                onClicked: backend.deleteCurrent()
-                            }
-                            Item { Layout.fillWidth: true }
-                            ToolButton {
-                                text: backend.currentThread.isUnread ? "●" : "○"
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Toggle read (U)")
-                                onClicked: backend.toggleReadCurrent()
-                            }
-                            ToolButton {
-                                text: backend.currentThread.isStarred ? "★" : "☆"
-                                font.pixelSize: 16
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Star (S)")
-                                onClicked: backend.toggleStarCurrent()
-                            }
-                            ToolButton {
-                                text: backend.aiDrawerOpen ? qsTr("Hide AI") : qsTr("✨ AI")
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("AI assistant (Space)")
-                                onClicked: backend.aiDrawerOpen = !backend.aiDrawerOpen
+                    // Attachments
+                    Flow {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 16
+                        spacing: 8
+                        visible: (backend.currentThread.attachments || []).length > 0
+                        Repeater {
+                            model: backend.currentThread.attachments || []
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: Math.min(320, chipRow.implicitWidth + 14)
+                                height: 34
+                                radius: win.smallCorner
+                                color: chipMouse.containsMouse ? win.hover : "transparent"
+                                border.color: win.line
+                                RowLayout {
+                                    id: chipRow
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 3
+                                    spacing: 7
+                                    Glyph { d: win.icons.clip; size: 14 }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        Layout.maximumWidth: 200
+                                        text: modelData.filename
+                                        color: win.strong
+                                        elide: Text.ElideMiddle
+                                    }
+                                    Text { text: modelData.sizeLabel; color: win.faint; font.pixelSize: 12 }
+                                    IconButton {
+                                        d: win.icons.save
+                                        size: 15
+                                        z: 2
+                                        tip: qsTr("Save as…")
+                                        onClicked: {
+                                            saveAttachmentDialog.attachmentIndex = modelData.index
+                                            saveAttachmentDialog.selectedFile = saveAttachmentDialog.currentFolder + "/" + modelData.filename
+                                            saveAttachmentDialog.open()
+                                        }
+                                    }
+                                }
+                                MouseArea {
+                                    id: chipMouse
+                                    anchors.fill: parent
+                                    anchors.rightMargin: 32
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.openAttachment(modelData.index)
+                                    ToolTip.visible: containsMouse
+                                    ToolTip.text: qsTr("Open %1").arg(modelData.mime)
+                                    ToolTip.delay: 400
+                                }
                             }
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: "#24262c" }
-
-                    RowLayout {
+                    // ------------------------------------------------ the gist
+                    // Space puts the short version above the letter, where it is read first.
+                    Item {
+                        id: gistBlock
                         Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        spacing: 0
+                        Layout.topMargin: 26
+                        visible: backend.aiDrawerOpen
+                        implicitHeight: gistCol.implicitHeight
 
-                        Flickable {
-                            id: reader
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            contentWidth: width
-                            contentHeight: contentCol.height + 48
-                            clip: true
-                            boundsBehavior: Flickable.StopAtBounds
-                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-                            Connections {
-                                target: backend
-                                function onCurrentThreadChanged() { reader.contentY = 0 }
+                        Rectangle { width: 2; height: parent.height; color: theme.accent }
+
+                        ColumnLayout {
+                            id: gistCol
+                            x: 20
+                            width: parent.width - 20
+                            spacing: 10
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                Text { text: qsTr("The gist"); font.pixelSize: 12; font.weight: Font.DemiBold; color: theme.accent }
+                                Text {
+                                    visible: backend.isAiBusy
+                                    text: qsTr("Reading…")
+                                    font.pixelSize: 12
+                                    color: win.dim
+                                    SequentialAnimation on opacity {
+                                        running: backend.isAiBusy
+                                        loops: Animation.Infinite
+                                        NumberAnimation { from: 1; to: 0.35; duration: 700 }
+                                        NumberAnimation { from: 0.35; to: 1; duration: 700 }
+                                    }
+                                }
+                                Item { Layout.fillWidth: true }
+                                Link {
+                                    text: qsTr("Summarise again")
+                                    visible: backend.aiSummary.length > 0 && !backend.isAiBusy
+                                    onClicked: backend.primaryAction()
+                                }
+                                IconButton { d: win.icons.close; size: 14; tip: qsTr("Close (Esc)"); onClicked: backend.aiDrawerOpen = false }
                             }
 
+                            ErrorText { text: backend.aiError }
+
+                            // One line per point, with a hanging dash; prose summaries stay a paragraph.
                             ColumnLayout {
-                                id: contentCol
-                                width: Math.min(parent.width - 48, 860)
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                y: 24
-                                spacing: 18
-                                visible: win.hasThread
-
-                                TextEdit {
-                                    Layout.fillWidth: true
-                                    text: backend.currentThread.subject || ""
-                                    font.pixelSize: 22
-                                    font.bold: true
-                                    color: "#ffffff"
-                                    wrapMode: Text.Wrap
-                                    readOnly: true
-                                    selectByMouse: true
-                                    selectionColor: theme.accent
-                                    activeFocusOnPress: false
-                                }
-
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: metaCol.implicitHeight + 20
-                                    radius: 8
-                                    color: "#1b1c22"
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.margins: 10
-                                        spacing: 12
-                                        Rectangle {
-                                            Layout.alignment: Qt.AlignTop
-                                            width: 32; height: 32; radius: 16
-                                            color: backend.currentThread.accountColor || theme.accent
-                                            Text {
-                                                anchors.centerIn: parent
-                                                text: (backend.currentThread.senderName || "?").charAt(0).toUpperCase()
-                                                font.bold: true; font.pixelSize: 15
-                                                color: "#121316"
-                                            }
-                                        }
-                                        ColumnLayout {
-                                            id: metaCol
-                                            Layout.fillWidth: true
-                                            spacing: 2
-                                            Text {
-                                                text: backend.currentThread.senderName || ""
-                                                font.bold: true; font.pixelSize: 13; color: "#ffffff"
-                                            }
-                                            Text {
-                                                text: "<" + (backend.currentThread.senderEmail || "") + ">"
-                                                font.pixelSize: 11; color: "#7e8391"
-                                            }
-                                            Text {
-                                                Layout.fillWidth: true
-                                                text: qsTr("To: %1").arg(backend.currentThread.to || "")
-                                                      + (backend.currentThread.cc ? "   " + qsTr("Cc: %1").arg(backend.currentThread.cc) : "")
-                                                font.pixelSize: 11; color: "#7e8391"
-                                                elide: Text.ElideRight
-                                            }
-                                        }
-                                        Text {
-                                            Layout.alignment: Qt.AlignTop
-                                            text: backend.currentThread.dateFull || ""
-                                            font.pixelSize: 12; color: "#7e8391"
-                                        }
-                                    }
-                                }
-
-                                // Attachments
-                                Flow {
-                                    Layout.fillWidth: true
-                                    spacing: 8
-                                    visible: (backend.currentThread.attachments || []).length > 0
-                                    Repeater {
-                                        model: backend.currentThread.attachments || []
-                                        delegate: Rectangle {
-                                            required property var modelData
-                                            width: Math.min(260, chipRow.implicitWidth + 16)
-                                            height: 36
-                                            radius: 8
-                                            color: chipMouse.containsMouse ? "#262830" : "#1b1c22"
-                                            border.color: "#2f323c"
-                                            RowLayout {
-                                                id: chipRow
-                                                anchors.fill: parent
-                                                anchors.leftMargin: 10
-                                                anchors.rightMargin: 4
-                                                spacing: 6
-                                                Text { text: "📎"; font.pixelSize: 12 }
-                                                Text {
-                                                    Layout.fillWidth: true
-                                                    Layout.maximumWidth: 150
-                                                    text: modelData.filename
-                                                    color: "#ffffff"; font.pixelSize: 12
-                                                    elide: Text.ElideMiddle
-                                                }
-                                                Text { text: modelData.sizeLabel; color: "#7e8391"; font.pixelSize: 11 }
-                                                ToolButton {
-                                                    text: "⤓"
-                                                    implicitWidth: 28; implicitHeight: 28
-                                                    z: 2
-                                                    ToolTip.visible: hovered
-                                                    ToolTip.text: qsTr("Save as…")
-                                                    onClicked: {
-                                                        saveAttachmentDialog.attachmentIndex = modelData.index
-                                                        saveAttachmentDialog.selectedFile = saveAttachmentDialog.currentFolder + "/" + modelData.filename
-                                                        saveAttachmentDialog.open()
-                                                    }
-                                                }
-                                            }
-                                            MouseArea {
-                                                id: chipMouse
-                                                anchors.fill: parent
-                                                anchors.rightMargin: 32
-                                                hoverEnabled: true
-                                                cursorShape: Qt.PointingHandCursor
-                                                onClicked: backend.openAttachment(modelData.index)
-                                                ToolTip.visible: containsMouse
-                                                ToolTip.text: qsTr("Open %1").arg(modelData.mime)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Remote content banner
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: bannerRow.implicitHeight + 4
-                                    radius: 8
-                                    color: "#22242c"
-                                    visible: !win.showPlain && backend.currentThread.hasRemote === true && !backend.currentThread.remoteAllowed
-                                    RowLayout {
-                                        id: bannerRow
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 12
-                                        anchors.rightMargin: 6
-                                        Text {
-                                            Layout.fillWidth: true
-                                            text: qsTr("Remote images are blocked to protect your privacy.")
-                                            color: "#a0a4b0"; font.pixelSize: 12
-                                            elide: Text.ElideRight
-                                        }
-                                        Button { flat: true; text: qsTr("Load images"); onClicked: backend.loadRemoteImages() }
-                                        Button { flat: true; text: qsTr("Always for this sender"); onClicked: backend.trustSenderImages() }
-                                    }
-                                }
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    visible: (backend.currentThread.html || "").length > 0
-                                    Item { Layout.fillWidth: true }
-                                    Text {
-                                        text: win.showPlain ? qsTr("Show formatted (V)") : qsTr("Show plain text (V)")
-                                        color: "#7e8391"; font.pixelSize: 11; font.underline: true
-                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: win.showPlain = !win.showPlain }
-                                    }
-                                }
-
-                                // HTML mail is shown on light "paper": it is designed for a white background.
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: htmlView.implicitHeight + 32
-                                    visible: !win.showPlain && (backend.currentThread.html || "").length > 0
-                                    radius: 8
-                                    color: "#ffffff"
-                                    clip: true
-                                    TextEdit {
-                                        id: htmlView
-                                        x: 16; y: 16
-                                        width: parent.width - 32
-                                        text: parent.visible ? backend.currentThread.html : ""
-                                        textFormat: TextEdit.RichText
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: backend.aiSummary.split("\n").filter(l => l.trim().length > 0)
+                                    delegate: Text {
+                                        required property string modelData
+                                        readonly property bool point: /^\s*([-*•]|\d+[.)])\s+/.test(modelData)
+                                        Layout.fillWidth: true
+                                        leftPadding: point ? 18 : 0
+                                        text: modelData.replace(/^\s*([-*•]|\d+[.)])\s+/, "")
+                                        textFormat: Text.PlainText
+                                        font.pixelSize: 15
+                                        lineHeight: 1.3
+                                        color: win.strong
                                         wrapMode: Text.Wrap
-                                        color: "#1f2328"
-                                        font.pixelSize: 14
-                                        readOnly: true
-                                        selectByMouse: true
-                                        activeFocusOnPress: false
-                                        onLinkActivated: (link) => win.openLink(link)
-                                        HoverHandler { cursorShape: htmlView.hoveredLink ? Qt.PointingHandCursor : Qt.IBeamCursor }
-                                        ToolTip.visible: hoveredLink.length > 0
-                                        ToolTip.text: hoveredLink
-                                        ToolTip.delay: 300
+                                        Text { visible: parent.point; text: "–"; font.pixelSize: 15; color: theme.accent }
                                     }
-                                }
-
-                                TextEdit {
-                                    Layout.fillWidth: true
-                                    visible: win.showPlain || (backend.currentThread.html || "").length === 0
-                                    text: backend.currentThread.body || qsTr("(This message has no text content.)")
-                                    font.pixelSize: 14
-                                    color: "#d8dce6"
-                                    wrapMode: Text.Wrap
-                                    textFormat: TextEdit.PlainText
-                                    readOnly: true
-                                    selectByMouse: true
-                                    selectionColor: theme.accent
-                                    activeFocusOnPress: false
                                 }
                             }
-
                             Text {
-                                anchors.centerIn: parent
-                                visible: !win.hasThread
-                                text: qsTr("No conversation selected")
-                                color: "#5d6270"
+                                Layout.fillWidth: true
+                                visible: backend.aiSummary.length === 0 && !backend.isAiBusy && backend.aiError.length === 0
+                                text: qsTr("Press Space to get the gist of this email.")
                                 font.pixelSize: 15
+                                color: win.dim
+                                wrapMode: Text.Wrap
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.topMargin: 4
+                                spacing: 2
+                                Text { text: qsTr("Draft a reply"); font.pixelSize: 12; color: win.faint; rightPadding: 6 }
+                                Link { text: qsTr("Casual"); enabled: !backend.isAiBusy; onClicked: backend.generateReply("casual") }
+                                Link { text: qsTr("Brief"); enabled: !backend.isAiBusy; onClicked: backend.generateReply("brief") }
+                                Link { text: qsTr("Formal"); enabled: !backend.isAiBusy; onClicked: backend.generateReply("normal") }
+                            }
+
+                            Area {
+                                id: draftArea
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: Math.min(260, Math.max(96, implicitHeight))
+                                visible: backend.aiDraft.length > 0
+                                text: backend.aiDraft
+                                onTextChanged: if (activeFocus) backend.aiDraft = text
+                            }
+                            Btn {
+                                visible: backend.aiDraft.length > 0
+                                enabled: !backend.isAiBusy
+                                text: qsTr("Edit in composer")
+                                onClicked: composeDialog.openReply(false, backend.aiDraft)
+                            }
+
+                            Field {
+                                id: askField
+                                Layout.fillWidth: true
+                                placeholderText: qsTr("Ask about this email, like “When is the deadline?”")
+                                enabled: !backend.isAiBusy
+                                onAccepted: { backend.askAi(text); text = "" }
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                visible: backend.aiAnswer.length > 0
+                                text: backend.aiAnswer
+                                font.pixelSize: 14
+                                color: win.ink
+                                wrapMode: Text.Wrap
                             }
                         }
+                    }
 
-                        // AI drawer
-                        Rectangle {
-                            visible: backend.aiDrawerOpen
-                            Layout.preferredWidth: 340
-                            Layout.fillHeight: true
-                            color: "#17181e"
-                            border.color: "#24262d"
-                            border.width: 1
+                    Rule { Layout.topMargin: 26 }
 
-                            ColumnLayout {
-                                anchors.fill: parent
-                                anchors.margins: 16
-                                spacing: 12
+                    // Remote content notice
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 14
+                        spacing: 4
+                        visible: !win.showPlain && backend.currentThread.hasRemote === true && !backend.currentThread.remoteAllowed
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("Remote images are blocked so senders can't see when you open this.")
+                            color: win.dim
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                        }
+                        Link { text: qsTr("Load images"); tint: theme.accent; onClicked: backend.loadRemoteImages() }
+                        Link { text: qsTr("Always for this sender"); onClicked: backend.trustSenderImages() }
+                    }
 
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    Text { text: "✨ " + qsTr("Gist AI Assistant"); font.bold: true; font.pixelSize: 14; color: "#ffffff" }
-                                    Item { Layout.fillWidth: true }
-                                    BusyIndicator {
-                                        running: backend.isAiBusy; visible: running
-                                        Layout.preferredWidth: 20; Layout.preferredHeight: 20
-                                    }
-                                    ToolButton { text: "✕"; onClicked: backend.aiDrawerOpen = false }
-                                }
+                    Link {
+                        Layout.alignment: Qt.AlignRight
+                        Layout.topMargin: 8
+                        visible: (backend.currentThread.html || "").length > 0
+                        text: win.showPlain ? qsTr("Formatted (V)") : qsTr("Plain text (V)")
+                        onClicked: win.showPlain = !win.showPlain
+                    }
 
-                                ErrorText { text: backend.aiError }
+                    // HTML mail is shown on paper: it is designed for a white background.
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 8
+                        Layout.preferredHeight: htmlView.implicitHeight + 40
+                        visible: !win.showPlain && (backend.currentThread.html || "").length > 0
+                        radius: win.smallCorner
+                        color: "#ffffff"
+                        border.color: theme.light ? win.line : "transparent"
+                        clip: true
+                        TextEdit {
+                            id: htmlView
+                            x: 20; y: 20
+                            width: parent.width - 40
+                            text: parent.visible ? backend.currentThread.html : ""
+                            textFormat: TextEdit.RichText
+                            wrapMode: Text.Wrap
+                            color: "#1f2328"
+                            font.pixelSize: 14
+                            readOnly: true
+                            selectByMouse: true
+                            activeFocusOnPress: false
+                            onLinkActivated: (link) => win.openLink(link)
+                            HoverHandler { cursorShape: htmlView.hoveredLink ? Qt.PointingHandCursor : Qt.IBeamCursor }
+                            ToolTip.visible: hoveredLink.length > 0
+                            ToolTip.text: hoveredLink
+                            ToolTip.delay: 300
+                        }
+                    }
 
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: Math.min(220, Math.max(90, summaryText.implicitHeight + 44))
-                                    radius: 8
-                                    color: "#20222a"
-                                    border.color: theme.accent
-                                    border.width: 1
+                    TextEdit {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 18
+                        visible: win.showPlain || (backend.currentThread.html || "").length === 0
+                        // Rich text only to get book-like leading; the body is escaped first.
+                        text: "<div style=\"white-space: pre-wrap; line-height: 128%\">"
+                              + win.escapeHtml(backend.currentThread.body || qsTr("(This message has no text content.)")) + "</div>"
+                        font.pixelSize: 15
+                        color: win.ink
+                        wrapMode: Text.Wrap
+                        textFormat: TextEdit.RichText
+                        readOnly: true
+                        selectByMouse: true
+                        selectionColor: win.selected
+                        selectedTextColor: win.strong
+                        activeFocusOnPress: false
+                    }
+                }
 
-                                    ColumnLayout {
-                                        anchors.fill: parent
-                                        anchors.margins: 12
-                                        spacing: 6
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            Text { text: qsTr("Summary"); font.bold: true; font.pixelSize: 12; color: theme.accent }
-                                            Item { Layout.fillWidth: true }
-                                            Text {
-                                                text: qsTr("Regenerate")
-                                                visible: backend.aiSummary.length > 0 && !backend.isAiBusy
-                                                font.pixelSize: 11; color: "#8a8f9d"; font.underline: true
-                                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: backend.primaryAction() }
-                                            }
-                                        }
-                                        ScrollView {
-                                            id: summaryScroll
-                                            Layout.fillWidth: true
-                                            Layout.fillHeight: true
-                                            clip: true
-                                            TextEdit {
-                                                id: summaryText
-                                                width: summaryScroll.availableWidth
-                                                text: backend.aiSummary || (backend.isAiBusy ? qsTr("Reading…") : qsTr("Press Space to get the gist of this email."))
-                                                font.pixelSize: 12
-                                                color: "#ffffff"
-                                                wrapMode: Text.Wrap
-                                                readOnly: true
-                                                selectByMouse: true
-                                                activeFocusOnPress: false
-                                            }
-                                        }
-                                    }
-                                }
+                Text {
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - 64, 360)
+                    visible: !win.hasThread
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    text: qsTr("Select a message to read it. J and K move through the list.")
+                    color: win.faint
+                }
+            }
+        }
 
-                                SectionLabel { text: qsTr("Draft a reply") }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 6
-                                    Button { Layout.fillWidth: true; text: qsTr("Casual"); enabled: !backend.isAiBusy; onClicked: backend.generateReply("casual") }
-                                    Button { Layout.fillWidth: true; text: qsTr("Brief"); enabled: !backend.isAiBusy; onClicked: backend.generateReply("brief") }
-                                    Button { Layout.fillWidth: true; text: qsTr("Formal"); enabled: !backend.isAiBusy; onClicked: backend.generateReply("normal") }
-                                }
+        // ----------------------------------------------------------- status line
+        // Like a terminal's status line: sync state on the left, the keys that
+        // act on the open message on the right. Every hint can be clicked.
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 32
+            color: win.sunk
 
-                                ScrollView {
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    TextArea {
-                                        id: draftArea
-                                        // Material floats a placeholder over text set from outside; show it only while empty.
-                                        placeholderText: text.length > 0 ? "" : qsTr("AI reply drafts appear here. Edit freely, then open in the composer.")
-                                        text: backend.aiDraft
-                                        font.pixelSize: 12
-                                        wrapMode: Text.Wrap
-                                        color: "#ffffff"
-                                        selectByMouse: true
-                                        topInset: 0; bottomInset: 0
-                                        padding: 12; topPadding: 12; bottomPadding: 12; leftPadding: 12; rightPadding: 12
-                                        background: Rectangle { radius: 6; color: "#20222a" }
-                                        onTextChanged: if (activeFocus) backend.aiDraft = text
-                                    }
-                                }
-                                Button {
-                                    Layout.fillWidth: true
-                                    text: qsTr("Open draft in composer")
-                                    enabled: backend.aiDraft.length > 0 && !backend.isAiBusy
-                                    onClicked: composeDialog.openReply(false, backend.aiDraft)
-                                }
+            Rule { anchors.top: parent.top; width: parent.width }
 
-                                SectionLabel { text: qsTr("Ask about this email") }
-                                TextField {
-                                    id: askField
-                                    Layout.fillWidth: true
-                                    placeholderText: qsTr("e.g. When is the deadline?")
-                                    font.pixelSize: 12
-                                    selectByMouse: true
-                                    enabled: !backend.isAiBusy
-                                    onAccepted: { backend.askAi(text); text = "" }
-                                }
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 8
+                spacing: 2
+
+                Rectangle {
+                    id: syncDot
+                    width: 6; height: 6; radius: 3
+                    color: backend.isSyncing || backend.isSending ? theme.accent : win.faint
+                    SequentialAnimation on opacity {
+                        running: backend.isSyncing || backend.isSending
+                        loops: Animation.Infinite
+                        onRunningChanged: if (!running) syncDot.opacity = 1
+                        NumberAnimation { from: 1; to: 0.3; duration: 600 }
+                        NumberAnimation { from: 0.3; to: 1; duration: 600 }
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 8
+                    text: backend.statusMessage || qsTr("Up to date")
+                    font.pixelSize: 12
+                    color: win.dim
+                    elide: Text.ElideRight
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: !backend.isSyncing
+                        onClicked: backend.refresh()
+                        ToolTip.visible: containsMouse
+                        ToolTip.text: qsTr("Sync now (Ctrl+R)")
+                        ToolTip.delay: 600
+                        hoverEnabled: true
+                    }
+                }
+
+                Repeater {
+                    model: [
+                        { "key": "Space", "label": qsTr("Gist"), "needsThread": true },
+                        { "key": "R", "label": qsTr("Reply"), "needsThread": true },
+                        { "key": "A", "label": qsTr("Reply all"), "needsThread": true },
+                        { "key": "F", "label": qsTr("Forward"), "needsThread": true },
+                        win.inArchiveOrTrash ? { "key": "I", "label": qsTr("To Inbox"), "needsThread": true }
+                                             : { "key": "E", "label": qsTr("Archive"), "needsThread": true },
+                        { "key": "#", "label": backend.activeFolder === "trash" ? qsTr("Delete forever") : qsTr("Delete"), "needsThread": true },
+                        { "key": "U", "label": backend.currentThread.isUnread ? qsTr("Mark read") : qsTr("Mark unread"), "needsThread": true },
+                        { "key": "?", "label": qsTr("All keys"), "needsThread": false }
+                    ]
+                    delegate: T.AbstractButton {
+                        id: hint
+                        required property var modelData
+                        enabled: !modelData.needsThread || win.hasThread
+                        opacity: enabled ? 1 : 0.4
+                        implicitHeight: 26
+                        implicitWidth: hintRow.implicitWidth + 14
+                        focusPolicy: Qt.NoFocus
+                        onClicked: win.runKey(modelData.key)
+                        background: Rectangle { radius: win.smallCorner; color: hint.hovered ? win.hover : "transparent" }
+                        contentItem: Item {
+                            Row {
+                                id: hintRow
+                                anchors.centerIn: parent
+                                spacing: 6
+                                Kbd { text: hint.modelData.key; anchors.verticalCenter: parent.verticalCenter }
                                 Text {
-                                    Layout.fillWidth: true
-                                    visible: backend.aiAnswer.length > 0
-                                    text: backend.aiAnswer
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: hint.modelData.label
                                     font.pixelSize: 12
-                                    color: "#d8dce6"
-                                    wrapMode: Text.Wrap
+                                    color: hint.hovered ? win.strong : win.dim
                                 }
                             }
                         }
@@ -894,15 +1079,10 @@ ApplicationWindow {
     }
 
     // ------------------------------------------------------------- compose
-    Dialog {
+    Sheet {
         id: composeDialog
-        Material.background: win.dialogColor
-        Overlay.modal: Rectangle { color: "#b3000000" }
-        background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
-        anchors.centerIn: parent
         width: Math.min(win.width - 80, 760)
         height: Math.min(win.height - 60, 640)
-        modal: true
         closePolicy: Popup.NoAutoClose
         title: isForward ? qsTr("Forward") : inReplyTo.length > 0 ? qsTr("Reply") : qsTr("New message")
 
@@ -926,10 +1106,10 @@ ApplicationWindow {
             Rectangle {
                 anchors.fill: parent
                 visible: parent.containsDrag
-                color: Qt.rgba(1, 1, 1, 0.06)
+                color: win.hover
                 border.color: theme.accent
                 border.width: 2
-                radius: 12
+                radius: win.corner
                 Text { anchors.centerIn: parent; text: qsTr("Drop to attach"); color: theme.accent; font.pixelSize: 16 }
             }
         }
@@ -943,7 +1123,7 @@ ApplicationWindow {
             }
         }
 
-        function reset() {
+        function clearForm() {
             error = ""; inReplyTo = ""; references = ""; isForward = false
             attachmentModel.clear()
             toField.text = ""; ccField.text = ""; bccField.text = ""
@@ -957,14 +1137,14 @@ ApplicationWindow {
         }
         function openNew() {
             if (!backend.hasAccounts) { accountDialog.openNew(); return }
-            reset()
+            clearForm()
             open()
             toField.forceActiveFocus()
         }
         function openReply(all, draft) {
             const ctx = backend.replyContext(all)
             if (!ctx.to) return
-            reset()
+            clearForm()
             selectAccount(ctx.accountId)
             toField.text = ctx.to
             ccField.text = ctx.cc
@@ -980,7 +1160,7 @@ ApplicationWindow {
         function openForward() {
             const ctx = backend.forwardContext()
             if (!ctx.subject) return
-            reset()
+            clearForm()
             isForward = true
             selectAccount(ctx.accountId)
             subjectField.text = ctx.subject
@@ -996,7 +1176,7 @@ ApplicationWindow {
         function openMailto(link) {
             if (!backend.hasAccounts) { accountDialog.openNew(); return }
             const m = backend.parseMailto(link)
-            reset()
+            clearForm()
             toField.text = m.to || ""
             ccField.text = m.cc || ""
             bccField.text = m.bcc || ""
@@ -1024,7 +1204,7 @@ ApplicationWindow {
 
         Connections {
             target: backend
-            function onSendFinished() { if (composeDialog.visible) { composeDialog.reset(); composeDialog.close() } }
+            function onSendFinished() { if (composeDialog.visible) { composeDialog.clearForm(); composeDialog.close() } }
             function onSendFailed(err) { composeDialog.error = err }
         }
 
@@ -1037,8 +1217,8 @@ ApplicationWindow {
 
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("From"); Layout.preferredWidth: 60 }
-                ComboBox {
+                Label { color: win.dim; text: qsTr("From"); Layout.preferredWidth: 60 }
+                Choice {
                     id: fromBox
                     Layout.fillWidth: true
                     model: backend.accounts
@@ -1047,36 +1227,33 @@ ApplicationWindow {
             }
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("To"); Layout.preferredWidth: 60 }
-                TextField { id: toField; Layout.fillWidth: true; selectByMouse: true; placeholderText: qsTr("name@example.com, …") }
+                Label { color: win.dim; text: qsTr("To"); Layout.preferredWidth: 60 }
+                Field { id: toField; Layout.fillWidth: true; selectByMouse: true; placeholderText: qsTr("name@example.com, …") }
                 CheckBox { id: showCc; text: qsTr("Cc/Bcc") }
             }
             RowLayout {
                 Layout.fillWidth: true
                 visible: showCc.checked
-                Label { text: qsTr("Cc"); Layout.preferredWidth: 60 }
-                TextField { id: ccField; Layout.fillWidth: true; selectByMouse: true }
+                Label { color: win.dim; text: qsTr("Cc"); Layout.preferredWidth: 60 }
+                Field { id: ccField; Layout.fillWidth: true; selectByMouse: true }
             }
             RowLayout {
                 Layout.fillWidth: true
                 visible: showCc.checked
-                Label { text: qsTr("Bcc"); Layout.preferredWidth: 60 }
-                TextField { id: bccField; Layout.fillWidth: true; selectByMouse: true }
+                Label { color: win.dim; text: qsTr("Bcc"); Layout.preferredWidth: 60 }
+                Field { id: bccField; Layout.fillWidth: true; selectByMouse: true }
             }
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("Subject"); Layout.preferredWidth: 60 }
-                TextField { id: subjectField; Layout.fillWidth: true; selectByMouse: true }
+                Label { color: win.dim; text: qsTr("Subject"); Layout.preferredWidth: 60 }
+                Field { id: subjectField; Layout.fillWidth: true; selectByMouse: true }
             }
             ScrollView {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                TextArea {
+                Area {
                     id: bodyArea
-                    wrapMode: Text.Wrap
-                    font.pixelSize: 13
-                    selectByMouse: true
-                    background: Rectangle { radius: 6; color: "#1b1c22" }
+                    font.pixelSize: 14
                 }
             }
             Flow {
@@ -1091,21 +1268,18 @@ ApplicationWindow {
                         required property string sizeLabel
                         height: 30
                         width: Math.min(240, attRow.implicitWidth + 12)
-                        radius: 6
-                        color: "#24262d"
+                        radius: win.smallCorner
+                        color: "transparent"
+                        border.color: win.line
                         RowLayout {
                             id: attRow
                             anchors.fill: parent
                             anchors.leftMargin: 8
                             spacing: 4
-                            Text { text: "📎"; font.pixelSize: 11 }
-                            Text { Layout.maximumWidth: 150; text: filename; color: "#ffffff"; font.pixelSize: 12; elide: Text.ElideMiddle }
-                            Text { text: sizeLabel; visible: sizeLabel.length > 0; color: "#7e8391"; font.pixelSize: 11 }
-                            ToolButton {
-                                text: "✕"
-                                implicitWidth: 26; implicitHeight: 26
-                                onClicked: attachmentModel.remove(index)
-                            }
+                            Glyph { d: win.icons.clip; size: 13 }
+                            Text { Layout.maximumWidth: 150; text: filename; color: win.strong; font.pixelSize: 12; elide: Text.ElideMiddle }
+                            Text { text: sizeLabel; visible: sizeLabel.length > 0; color: win.faint; font.pixelSize: 12 }
+                            IconButton { d: win.icons.close; size: 12; implicitWidth: 24; implicitHeight: 24; tip: qsTr("Remove"); onClicked: attachmentModel.remove(index) }
                         }
                     }
                 }
@@ -1113,22 +1287,20 @@ ApplicationWindow {
             ErrorText { text: composeDialog.error }
             RowLayout {
                 Layout.fillWidth: true
-                Button {
-                    text: qsTr("📎 Attach")
+                Btn {
+                    text: qsTr("Attach files")
                     flat: true
                     enabled: !backend.isSending
                     onClicked: attachDialog.open()
                 }
-                Text { text: qsTr("Ctrl+Enter to send · Esc to close · drop files to attach"); color: "#7e8391"; font.pixelSize: 11 }
+                Text { text: qsTr("Ctrl+Enter sends. Drop files here to attach them."); color: win.faint; font.pixelSize: 12 }
                 Item { Layout.fillWidth: true }
                 BusyIndicator { running: backend.isSending; visible: running; Layout.preferredWidth: 24; Layout.preferredHeight: 24 }
-                Button { text: qsTr("Discard"); enabled: !backend.isSending; onClicked: { composeDialog.reset(); composeDialog.close() } }
-                Button {
+                Btn { text: qsTr("Discard"); enabled: !backend.isSending; onClicked: { composeDialog.clearForm(); composeDialog.close() } }
+                Btn {
                     text: backend.isSending ? qsTr("Sending…") : qsTr("Send")
                     enabled: !backend.isSending
                     highlighted: true
-                    Material.background: theme.accent
-                    Material.foreground: theme.accentForeground
                     onClicked: composeDialog.send()
                 }
             }
@@ -1136,14 +1308,9 @@ ApplicationWindow {
     }
 
     // -------------------------------------------------------------- account
-    Dialog {
+    Sheet {
         id: accountDialog
-        Material.background: win.dialogColor
-        Overlay.modal: Rectangle { color: "#b3000000" }
-        background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
-        anchors.centerIn: parent
         width: 480
-        modal: true
         closePolicy: Popup.CloseOnEscape
         title: accountId.length > 0 ? qsTr("Edit account") : qsTr("Add an email account")
 
@@ -1208,22 +1375,22 @@ ApplicationWindow {
             anchors.fill: parent
             spacing: 8
 
-            ComboBox {
+            Choice {
                 id: providerBox
                 Layout.fillWidth: true
                 model: ["Gmail", "Outlook / Microsoft 365", "Fastmail", "iCloud", "Yahoo", qsTr("Other (IMAP/SMTP)")]
                 onActivated: accountDialog.applyPreset()
             }
-            ComboBox {
+            Choice {
                 id: authBox
                 Layout.fillWidth: true
                 visible: accountDialog.canOAuth
                 model: [providerBox.currentIndex === 0 ? qsTr("Sign in with Google") : qsTr("Sign in with Microsoft"),
                         qsTr("App password")]
             }
-            TextField { id: emailField; Layout.fillWidth: true; placeholderText: qsTr("Email address"); selectByMouse: true; inputMethodHints: Qt.ImhEmailCharactersOnly }
-            TextField { id: nameField; Layout.fillWidth: true; placeholderText: qsTr("Your name (shown to recipients)"); selectByMouse: true }
-            TextField {
+            Field { id: emailField; Layout.fillWidth: true; placeholderText: qsTr("Email address"); selectByMouse: true; inputMethodHints: Qt.ImhEmailCharactersOnly }
+            Field { id: nameField; Layout.fillWidth: true; placeholderText: qsTr("Your name (shown to recipients)"); selectByMouse: true }
+            Field {
                 id: passField
                 Layout.fillWidth: true
                 visible: !accountDialog.useOAuth
@@ -1236,8 +1403,8 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 visible: !accountDialog.useOAuth && providerBox.currentIndex <= 4
                 wrapMode: Text.Wrap
-                font.pixelSize: 11
-                color: "#8a8f9d"
+                font.pixelSize: 12
+                color: win.dim
                 text: qsTr("Most providers require an app password for IMAP when two-factor sign-in is on. Gist keeps it in your system keyring, not on disk.")
             }
             CheckBox { id: advanced; text: qsTr("Server settings"); visible: providerBox.currentIndex !== 5 }
@@ -1245,11 +1412,11 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 visible: accountDialog.showServers
                 columns: 2
-                TextField { id: imapHost; Layout.fillWidth: true; placeholderText: qsTr("IMAP server"); selectByMouse: true }
-                TextField { id: imapPort; Layout.preferredWidth: 80; placeholderText: "993"; validator: IntValidator { bottom: 1; top: 65535 } }
-                TextField { id: smtpHost; Layout.fillWidth: true; placeholderText: qsTr("SMTP server"); selectByMouse: true }
-                TextField { id: smtpPort; Layout.preferredWidth: 80; placeholderText: "465"; validator: IntValidator { bottom: 1; top: 65535 } }
-                TextField { id: userField; Layout.fillWidth: true; Layout.columnSpan: 2; placeholderText: qsTr("Username (defaults to the email address)"); selectByMouse: true }
+                Field { id: imapHost; Layout.fillWidth: true; placeholderText: qsTr("IMAP server"); selectByMouse: true }
+                Field { id: imapPort; Layout.preferredWidth: 80; placeholderText: "993"; validator: IntValidator { bottom: 1; top: 65535 } }
+                Field { id: smtpHost; Layout.fillWidth: true; placeholderText: qsTr("SMTP server"); selectByMouse: true }
+                Field { id: smtpPort; Layout.preferredWidth: 80; placeholderText: "465"; validator: IntValidator { bottom: 1; top: 65535 } }
+                Field { id: userField; Layout.fillWidth: true; Layout.columnSpan: 2; placeholderText: qsTr("Username (defaults to the email address)"); selectByMouse: true }
             }
             Text {
                 Layout.fillWidth: true
@@ -1262,13 +1429,11 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 Item { Layout.fillWidth: true }
-                Button { text: qsTr("Cancel"); onClicked: accountDialog.close() }
-                Button {
+                Btn { text: qsTr("Cancel"); onClicked: accountDialog.close() }
+                Btn {
                     text: accountDialog.useOAuth ? qsTr("Sign in in browser") : qsTr("Save")
                     enabled: !accountDialog.waiting && emailField.text.length > 0
                     highlighted: true
-                    Material.background: theme.accent
-                    Material.foreground: theme.accentForeground
                     onClicked: accountDialog.submit()
                 }
             }
@@ -1276,15 +1441,10 @@ ApplicationWindow {
     }
 
     // ------------------------------------------------------------- settings
-    Dialog {
+    Sheet {
         id: settingsDialog
-        Material.background: win.dialogColor
-        Overlay.modal: Rectangle { color: "#b3000000" }
-        background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
-        anchors.centerIn: parent
         width: Math.min(win.width - 80, 560)
         height: Math.min(win.height - 60, 560)
-        modal: true
         title: qsTr("Settings")
         property var s: ({})
         property string error: ""
@@ -1348,46 +1508,46 @@ ApplicationWindow {
                         delegate: RowLayout {
                             required property var modelData
                             Layout.fillWidth: true
-                            Rectangle { width: 10; height: 10; radius: 5; color: modelData.color || theme.accent }
+                            Rectangle { width: 6; height: 6; radius: 3; color: modelData.color || theme.accent }
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 spacing: 0
-                                Text { text: modelData.email; color: "#ffffff"; font.pixelSize: 13 }
+                                Text { text: modelData.email; color: win.strong; font.pixelSize: 13 }
                                 Text {
-                                    text: modelData.imapHost + " · " + (modelData.auth === "password" ? qsTr("password in keyring") : qsTr("OAuth"))
-                                    color: "#7e8391"; font.pixelSize: 11
+                                    text: modelData.imapHost + ", " + (modelData.auth === "password" ? qsTr("password in keyring") : qsTr("OAuth"))
+                                    color: win.dim; font.pixelSize: 12
                                 }
                             }
-                            Button { text: qsTr("Edit"); flat: true; onClicked: { settingsDialog.close(); accountDialog.openEdit(modelData) } }
-                            Button {
+                            Btn { text: qsTr("Edit"); flat: true; onClicked: { settingsDialog.close(); accountDialog.openEdit(modelData) } }
+                            Btn {
                                 text: qsTr("Remove")
                                 flat: true
                                 onClicked: confirmRemove.ask(modelData)
                             }
                         }
                     }
-                    Button { text: qsTr("＋ Add account"); onClicked: { settingsDialog.close(); accountDialog.openNew() } }
+                    Btn { text: qsTr("Add account"); onClicked: { settingsDialog.close(); accountDialog.openNew() } }
                     Item { Layout.fillHeight: true }
                 }
 
                 // AI
                 ColumnLayout {
                     spacing: 8
-                    ComboBox {
+                    Choice {
                         id: providerSel
                         Layout.fillWidth: true
                         model: [qsTr("Ollama (local, private)"), "Anthropic Claude", qsTr("OpenAI or compatible"), "Google Gemini"]
                         onActivated: settingsDialog.loadProviderFields()
                     }
-                    TextField { id: modelField; Layout.fillWidth: true; placeholderText: qsTr("Model"); selectByMouse: true }
-                    TextField {
+                    Field { id: modelField; Layout.fillWidth: true; placeholderText: qsTr("Model"); selectByMouse: true }
+                    Field {
                         id: urlField
                         Layout.fillWidth: true
                         visible: settingsDialog.provider === "ollama" || settingsDialog.provider === "openai"
                         placeholderText: qsTr("Server URL")
                         selectByMouse: true
                     }
-                    TextField {
+                    Field {
                         id: keyField
                         Layout.fillWidth: true
                         visible: settingsDialog.provider !== "ollama"
@@ -1399,8 +1559,8 @@ ApplicationWindow {
                     Text {
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
-                        font.pixelSize: 11
-                        color: "#8a8f9d"
+                        font.pixelSize: 12
+                        color: win.dim
                         text: settingsDialog.provider === "ollama"
                               ? qsTr("Runs on your machine: install Ollama, then run `ollama pull %1`. Nothing leaves your computer.").arg(modelField.text || "llama3.2")
                               : qsTr("The open email is sent to this provider when you ask for a summary, draft or answer.")
@@ -1411,14 +1571,14 @@ ApplicationWindow {
                 // General
                 ColumnLayout {
                     spacing: 8
-                    Label { text: qsTr("Desktop notifications for new mail") }
-                    ComboBox {
+                    Label { color: win.dim; text: qsTr("Desktop notifications for new mail") }
+                    Choice {
                         id: notifySel
                         Layout.fillWidth: true
                         model: [qsTr("All new mail"), qsTr("Important only (high priority, starred, people you've written to)"), qsTr("Off")]
                     }
-                    Label { text: qsTr("Name used to sign AI drafts") }
-                    TextField { id: signatureField; Layout.fillWidth: true; placeholderText: qsTr("Defaults to the account name"); selectByMouse: true }
+                    Label { color: win.dim; text: qsTr("Name used to sign AI drafts") }
+                    Field { id: signatureField; Layout.fillWidth: true; placeholderText: qsTr("Defaults to the account name"); selectByMouse: true }
                     Item { Layout.fillHeight: true }
                 }
 
@@ -1428,47 +1588,40 @@ ApplicationWindow {
                     Text {
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
-                        font.pixelSize: 11
-                        color: "#8a8f9d"
+                        font.pixelSize: 12
+                        color: win.dim
                         text: qsTr("Browser sign-in needs an OAuth client of type “Desktop app”, registered in Google Cloud Console or Microsoft Entra. See README → OAuth setup.")
                     }
-                    TextField { id: googleId; Layout.fillWidth: true; placeholderText: qsTr("Google client ID"); selectByMouse: true }
-                    TextField {
+                    Field { id: googleId; Layout.fillWidth: true; placeholderText: qsTr("Google client ID"); selectByMouse: true }
+                    Field {
                         id: googleSecret
                         Layout.fillWidth: true
                         echoMode: TextInput.Password
                         placeholderText: settingsDialog.s.google_client_secret_set ? qsTr("Google client secret (saved; type to replace)") : qsTr("Google client secret")
                         selectByMouse: true
                     }
-                    TextField { id: msId; Layout.fillWidth: true; placeholderText: qsTr("Microsoft application (client) ID"); selectByMouse: true }
+                    Field { id: msId; Layout.fillWidth: true; placeholderText: qsTr("Microsoft application (client) ID"); selectByMouse: true }
                     Item { Layout.fillHeight: true }
                 }
             }
             ErrorText { text: settingsDialog.error }
             RowLayout {
                 Layout.fillWidth: true
-                Text { text: settingsDialog.saved; color: theme.accent; font.pixelSize: 12 }
+                Text { text: settingsDialog.saved; color: win.dim; font.pixelSize: 12 }
                 Item { Layout.fillWidth: true }
-                Button { text: qsTr("Close"); onClicked: settingsDialog.close() }
-                Button {
+                Btn { text: qsTr("Close"); onClicked: settingsDialog.close() }
+                Btn {
                     text: qsTr("Save")
                     visible: tabs.currentIndex > 0
                     highlighted: true
-                    Material.background: theme.accent
-                    Material.foreground: theme.accentForeground
                     onClicked: settingsDialog.save()
                 }
             }
         }
     }
 
-    Dialog {
+    Sheet {
         id: confirmRemove
-        Material.background: win.dialogColor
-        Overlay.modal: Rectangle { color: "#b3000000" }
-        background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
-        anchors.centerIn: parent
-        modal: true
         title: qsTr("Remove account?")
         property var account: ({})
         function ask(acc) { account = acc; open() }
@@ -1476,21 +1629,16 @@ ApplicationWindow {
         Text {
             width: 360
             wrapMode: Text.Wrap
-            color: "#ffffff"
+            color: win.ink
             text: qsTr("Gist will forget %1 and delete its downloaded mail and saved password from this computer. Mail on the server is not touched.").arg(confirmRemove.account.email || "")
         }
         onAccepted: settingsDialog.error = backend.removeAccount(account.id)
     }
 
     // ------------------------------------------------------------ shortcuts
-    Dialog {
+    Sheet {
         id: helpDialog
-        Material.background: win.dialogColor
-        Overlay.modal: Rectangle { color: "#b3000000" }
-        background: Rectangle { color: win.dialogColor; radius: 12; border.color: "#2f323c" }
-        anchors.centerIn: parent
         width: 520
-        modal: true
         title: qsTr("Keyboard shortcuts")
         standardButtons: Dialog.Close
 
@@ -1530,14 +1678,12 @@ ApplicationWindow {
                     RowLayout {
                         anchors.fill: parent
                         spacing: 12
-                        Rectangle {
-                            Layout.preferredWidth: 120
-                            height: 22
-                            radius: 4
-                            color: "#2a2d37"
-                            Text { anchors.centerIn: parent; text: modelData.key; font.bold: true; font.pixelSize: 11; color: theme.accent }
+                        Item {
+                            Layout.preferredWidth: 132
+                            implicitHeight: 18
+                            Kbd { text: modelData.key }
                         }
-                        Text { Layout.fillWidth: true; text: modelData.desc; font.pixelSize: 12; color: "#ffffff" }
+                        Text { Layout.fillWidth: true; text: modelData.desc; color: win.ink }
                     }
                 }
             }

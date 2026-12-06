@@ -5,6 +5,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
+#include <QFontDatabase>
+#include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -70,6 +73,41 @@ QString Theme::readAccent(const QString &path) {
     return "#FFD60A";
 }
 
+void Theme::installFonts() {
+    QFontDatabase::addApplicationFont(":/fonts/IBMPlexSans.ttf");
+    QFontDatabase::addApplicationFont(":/fonts/IBMPlexMono-Medium.ttf");
+    QFont font("IBM Plex Sans");
+    font.setPixelSize(13);
+    font.setHintingPreference(QFont::PreferNoHinting);
+    QGuiApplication::setFont(font);
+}
+
+QVariantMap Theme::readColors(const QString &path, bool *light) {
+    // Used outside Omarchy, and for any key a theme leaves out: warm graphite with the default accent.
+    QVariantMap colors{
+        {"accent", "#FFD60A"},           {"selection", "#34332F"},       {"background", "#1C1B19"},
+        {"dark_background", "#161513"},  {"darker_background", "#100F0E"}, {"lighter_background", "#272623"},
+        {"foreground", "#DAD6CD"},       {"bright_foreground", "#F4F1EA"}, {"red", "#E8796B"},
+        {"green", "#A9C08A"},
+    };
+    bool isLight = false;
+    QFile file(path);
+    if (!path.isEmpty() && file.open(QIODevice::ReadOnly)) {
+        const QString text = QString::fromUtf8(file.readAll());
+        static const QRegularExpression entry(R"re(^\s*([a-z_]+)\s*=\s*["'](#[0-9a-fA-F]{6})["'])re",
+                                              QRegularExpression::MultilineOption);
+        for (auto it = entry.globalMatch(text); it.hasNext();) {
+            const auto m = it.next();
+            colors[m.captured(1)] = m.captured(2);
+        }
+        static const QRegularExpression mode(R"re(^\s*mode\s*=\s*["']light["'])re", QRegularExpression::MultilineOption);
+        isLight = mode.match(text).hasMatch();
+    }
+    if (light)
+        *light = isLight;
+    return colors;
+}
+
 QString Theme::accentForeground() const {
     const QColor c(m_accent);
     auto linear = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
@@ -93,9 +131,14 @@ void Theme::reload() {
         if (QFileInfo::exists(path))
             m_watcher.addPath(path);
 
-    const auto accent = readAccent(m_directory + "/theme/colors.toml");
-    if (accent != m_accent) {
+    const QString path = m_directory + "/theme/colors.toml";
+    const auto accent = readAccent(path);
+    bool light = false;
+    const auto colors = readColors(path, &light);
+    if (accent != m_accent || colors != m_colors || light != m_light) {
         m_accent = accent;
+        m_colors = colors;
+        m_light = light;
         emit changed();
     }
 }

@@ -3,5 +3,7 @@
         <file alias="Main.qml">Main.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
+        <file alias="fonts/IBMPlexSans.ttf">fonts/IBMPlexSans.ttf</file>
+        <file alias="fonts/IBMPlexMono-Medium.ttf">fonts/IBMPlexMono-Medium.ttf</file>
     </qresource>
 </RCC>

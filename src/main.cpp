@@ -22,6 +22,7 @@ int main(int argc, char *argv[]) {
     app.setWindowIcon(QIcon::fromTheme("gist-mail"));
 
     QQuickStyle::setStyle("Material");
+    Theme::installFonts();
 
     Translator translator;
     app.installTranslator(&translator);

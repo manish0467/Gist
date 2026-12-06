@@ -311,6 +311,26 @@ private slots:
         Theme theme;
         QVERIFY(!theme.accent().isEmpty());
     }
+
+    void testThemeReadsWholePalette() {
+        QTemporaryDir dir;
+        QFile file(dir.filePath("colors.toml"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("mode = \"light\"\naccent = \"#1e66f5\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\"\n");
+        file.close();
+        bool light = false;
+        const auto colors = Theme::readColors(file.fileName(), &light);
+        QVERIFY(light);
+        QCOMPARE(colors.value("background").toString(), QString("#eff1f5"));
+        QCOMPARE(colors.value("accent").toString(), QString("#1e66f5"));
+        // Keys the theme leaves out fall back to Gist's own palette.
+        QVERIFY(!colors.value("selection").toString().isEmpty());
+        QVERIFY(!colors.value("bright_foreground").toString().isEmpty());
+
+        bool dark = true;
+        Theme::readColors(dir.filePath("missing.toml"), &dark);
+        QVERIFY(!dark);
+    }
 };
 
 QTEST_MAIN(GistTests)
