@@ -13,12 +13,13 @@
 
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
+    // Keeps the data folder (~/.local/share/gist) from earlier versions.
     app.setApplicationName("gist");
     app.setApplicationVersion(QStringLiteral(GIST_VERSION));
 
     // Match Wayland app_id and desktop entry icon
-    app.setDesktopFileName("gist");
-    app.setWindowIcon(QIcon::fromTheme("gist"));
+    app.setDesktopFileName("gist-mail");
+    app.setWindowIcon(QIcon::fromTheme("gist-mail"));
 
     QQuickStyle::setStyle("Material");
 

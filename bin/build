@@ -14,4 +14,4 @@ cd "$ROOT/build"
 qmake6 "$ROOT/gist.pro"
 make -j"$(nproc)"
 
-echo "Built $ROOT/build/gist"
+echo "Built $ROOT/build/gist-mail"

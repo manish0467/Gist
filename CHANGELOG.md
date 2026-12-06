@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 — 2026-12-06
+
+### Changed
+- Package and command renamed to `gist-mail`; `gist` is the official
+  GitHub Gist CLI package. The app is still called Gist, and settings, mail
+  and keyring entries carry over. Hyprland window rules that match the class
+  `gist` need to use `gist-mail`.
+
+### Added
+- AUR packaging: builds from the release tarball with locked dependencies.
+
 ## 0.2.0 — 2026-12-06
 
 First release that works as a daily mail client.

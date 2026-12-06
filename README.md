@@ -35,12 +35,16 @@ changes you make offline are queued and pushed on the next sync.
   Clicking a notification opens the message.
 - Follows Omarchy accent colours and Hyprland corner rounding live.
 
+## Install
+
+From the AUR: `yay -S gist-mail` (or any AUR helper). Run it as `gist-mail`.
+
 ## Build, test, install
 
 ```sh
-bin/build     # Rust core (release) + Qt UI  ->  build/gist
+bin/build     # Rust core (release) + Qt UI  ->  build/gist-mail
 bin/test      # Rust unit tests + Qt UI tests (offscreen, in-memory keyring)
-bin/install   # build an Arch package and install it with makepkg
+bin/install   # package this working tree with makepkg and install it
 ```
 
 Requirements: `rust`, `qt6-base`, `qt6-declarative`, `qt6-wayland`, `openssl`,

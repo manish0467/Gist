@@ -1,35 +1,66 @@
-pkgname=gist
-pkgver=0.2.0
+# Maintainer: Manish <manish0467 at users dot noreply dot github dot com>
+pkgname=gist-mail
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Native fast AI-augmented email client for Omarchy and Arch Linux'
 arch=('x86_64' 'aarch64')
 url='https://github.com/manish0467/Gist'
 license=('MIT')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'openssl' 'dbus' 'gcc-libs' 'glibc')
-makedepends=('rust' 'cargo' 'make' 'gcc')
+makedepends=('rust' 'cargo')
+# The Rust core bundles C code (SQLite) in a static library; GCC LTO objects
+# inside it do not link.
+options=('!lto')
 optdepends=(
   'gnome-keyring: Secret Service provider for saved passwords and API keys'
   'kwallet: alternative Secret Service provider'
   'keepassxc: alternative Secret Service provider'
   'ollama: local, private AI summaries and drafts'
 )
-source=()
-sha256sums=()
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')  # run updpkgsums after tagging v$pkgver
+
+_srcdir="Gist-$pkgver"
+
+prepare() {
+  cd "$_srcdir/core"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
 
 build() {
-  cd "$startdir/.."
-  ./bin/build
+  cd "$_srcdir"
+  export RUSTUP_TOOLCHAIN=stable
+  # gist.pro links core/target/release/libgist_core.a; keep cargo's output there.
+  export CARGO_TARGET_DIR="$srcdir/$_srcdir/core/target"
+  (cd core && cargo build --frozen --release)
+
+  mkdir -p build
+  cd build
+  qmake6 ../gist.pro
+  make
 }
 
 check() {
-  cd "$startdir/.."
-  ./bin/test
+  cd "$_srcdir"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/$_srcdir/core/target"
+  # Tests never touch the real keyring.
+  export GIST_SECRET_BACKEND=memory
+  (cd core && cargo test --frozen --release)
+
+  mkdir -p build/tests
+  cd build/tests
+  qmake6 ../../tests/gist_tests.pro
+  make
+  QT_QPA_PLATFORM=offscreen ./gist_tests
 }
 
 package() {
-  cd "$startdir/.."
-  install -Dm755 build/gist "$pkgdir/usr/bin/gist"
-  install -Dm644 pkgbuild/gist.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/gist.svg"
-  install -Dm644 pkgbuild/gist.desktop "$pkgdir/usr/share/applications/gist.desktop"
+  cd "$_srcdir"
+  install -Dm755 build/gist-mail "$pkgdir/usr/bin/gist-mail"
+  install -Dm644 pkgbuild/gist-mail.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/gist-mail.svg"
+  install -Dm644 pkgbuild/gist-mail.desktop "$pkgdir/usr/share/applications/gist-mail.desktop"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

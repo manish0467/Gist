@@ -1,11 +1,11 @@
 QT += core gui qml quick quickcontrols2 dbus network
 
 CONFIG += c++17 release
-TARGET = gist
+TARGET = gist-mail
 TEMPLATE = app
 
 # Release version (bin/bump-version keeps Cargo.toml and PKGBUILD in step).
-VERSION = 0.2.0
+VERSION = 0.2.1
 DEFINES += GIST_VERSION=\\\"$$VERSION\\\"
 
 INCLUDEPATH += core/include

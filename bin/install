@@ -1,7 +1,27 @@
 #!/bin/sh
+# Builds an Arch package from this working tree (not the GitHub release the
+# AUR PKGBUILD downloads) and installs it.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-"$ROOT/bin/build"
-cd "$ROOT/pkgbuild"
-exec makepkg -fsi "$@"
+VERSION="$(sed -n 's/^pkgver=//p' "$ROOT/pkgbuild/PKGBUILD")"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# Tracked and new (not ignored) files, laid out like the GitHub tarball.
+cd "$ROOT"
+git ls-files -co --exclude-standard -z \
+  | tar --null -T - --transform "s,^,Gist-$VERSION/," -czf "$WORK/gist-mail-$VERSION.tar.gz"
+
+sed -e 's|^source=.*|source=("gist-mail-$pkgver.tar.gz")|' \
+    -e "s|^sha256sums=.*|sha256sums=('SKIP')|" \
+    "$ROOT/pkgbuild/PKGBUILD" > "$WORK/PKGBUILD"
+cd "$WORK"
+makepkg -f "$@"
+if [ "${GIST_NO_INSTALL:-}" = 1 ]; then
+  mkdir -p "$ROOT/build"
+  cp ./*.pkg.tar.zst "$ROOT/build/"
+  echo "Package(s) copied to $ROOT/build/"
+else
+  sudo pacman -U ./gist-mail-"$VERSION"-*.pkg.tar.zst
+fi

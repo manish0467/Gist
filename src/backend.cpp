@@ -812,7 +812,7 @@ void Backend::notifyNewMail(const QJsonObject &event) {
         hints["urgency"] = QVariant::fromValue<uchar>(2);
 
     QDBusReply<uint> reply = notifications.call(
-        "Notify", QString("Gist"), uint(0), QString("gist"), summary, body,
+        "Notify", QString("Gist"), uint(0), QString("gist-mail"), summary, body,
         QStringList{"default", tr("Open")}, hints, int(-1));
     if (reply.isValid())
         m_notifications.insert(reply.value(), target);

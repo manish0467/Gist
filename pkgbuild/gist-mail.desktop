@@ -2,8 +2,8 @@
 Type=Application
 Name=Gist
 Comment=Native fast AI email client
-Exec=gist
-Icon=gist
+Exec=gist-mail
+Icon=gist-mail
 Terminal=false
 Categories=Network;Email;Utility;
-StartupWMClass=gist
+StartupWMClass=gist-mail
