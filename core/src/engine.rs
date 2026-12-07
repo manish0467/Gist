@@ -9,7 +9,7 @@ use crate::parse;
 use crate::render;
 use crate::secrets;
 use crate::smtp::{self, OutAttachment, Outgoing};
-use crate::storage::Storage;
+use crate::storage::{Storage, ThreadQuery};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,20 @@ pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 const ACCOUNT_COLORS: [&str; 6] = ["#64D2FF", "#FFD60A", "#30D158", "#FF9F0A", "#BF5AF2", "#FF6482"];
 const IDLE_REFRESH: Duration = Duration::from_secs(240);
 const POLL_INTERVAL: Duration = Duration::from_secs(300);
+/// How long archive, delete and move wait before reaching the server, so
+/// Undo can take them back without a round trip.
+pub const UNDO_WINDOW: i64 = 10;
+/// Default seconds a sent message waits before it goes out (Undo send).
+const UNDO_SEND_SECONDS: u64 = 5;
+
+/// The last change Undo can take back.
+enum Undo {
+    /// Messages moved locally: id, folder and uid before the move, and the
+    /// queued server op that carries the move out (none for local-only mail).
+    Moved { items: Vec<(String, String, u32, Option<i64>)> },
+    /// Snooze times before a snooze changed them.
+    Snoozed { items: Vec<(String, i64)> },
+}
 
 #[derive(Default)]
 struct Worker {
@@ -41,7 +55,27 @@ pub struct Engine {
     loading: Mutex<HashSet<String>>,
     /// Accounts whose server cannot answer partial fetches readably.
     whole_fetch: Mutex<HashSet<String>>,
+    last_undo: Mutex<Option<Undo>>,
+    /// Sends waiting out their undo delay, and those the user took back.
+    pending_sends: Mutex<HashSet<String>>,
+    cancelled_sends: Mutex<HashSet<String>>,
+    snooze_timer: AtomicBool,
+    /// Off in gist-mcp: the app syncs, so two processes do not.
+    background_sync: AtomicBool,
     shutdown: AtomicBool,
+}
+
+/// "ids" as a list, or "id" alone.
+fn ids_of(p: &Value) -> Result<Vec<String>, String> {
+    match p.get("ids") {
+        Some(v) => Ok(v
+            .as_array()
+            .ok_or("ids must be a list")?
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect()),
+        None => Ok(vec![s(p, "id")]).map(|v| v.into_iter().filter(|i| !i.is_empty()).collect()),
+    }
 }
 
 fn s(v: &Value, key: &str) -> String {
@@ -68,8 +102,19 @@ impl Engine {
             workers: Mutex::new(HashMap::new()),
             loading: Mutex::new(HashSet::new()),
             whole_fetch: Mutex::new(HashSet::new()),
+            last_undo: Mutex::new(None),
+            pending_sends: Mutex::new(HashSet::new()),
+            cancelled_sends: Mutex::new(HashSet::new()),
+            snooze_timer: AtomicBool::new(false),
+            background_sync: AtomicBool::new(true),
             shutdown: AtomicBool::new(false),
         }))
+    }
+
+    /// With background sync off, local changes are only queued; the caller
+    /// decides when to sync (sync_blocking).
+    pub fn set_background_sync(&self, on: bool) {
+        self.background_sync.store(on, Ordering::SeqCst);
     }
 
     pub fn set_emitter(&self, emit: Option<Emit>) {
@@ -104,6 +149,7 @@ impl Engine {
     pub fn call(self: &Arc<Self>, method: &str, p: &Value) -> Result<Value, String> {
         match method {
             "start" => {
+                self.start_snooze_timer();
                 for acc in self.storage.get_accounts().map_err(|e| e.to_string())? {
                     self.spawn_sync(&acc.id);
                     self.start_idle(&acc.id);
@@ -132,12 +178,14 @@ impl Engine {
                 Ok(serde_json::to_value(list).unwrap())
             }
             "list_threads" => {
-                let folder = Some(s(p, "folder")).filter(|f| !f.is_empty()).unwrap_or_else(|| "inbox".into());
-                let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(500) as u32;
-                let rows = self
-                    .storage
-                    .list_threads(&folder, &s(p, "query"), limit)
-                    .map_err(|e| e.to_string())?;
+                let q = ThreadQuery {
+                    folder: Some(s(p, "folder")).filter(|f| !f.is_empty()).unwrap_or_else(|| "inbox".into()),
+                    query: s(p, "query"),
+                    limit: p.get("limit").and_then(Value::as_u64).unwrap_or(500) as u32,
+                    account: s(p, "account_id"),
+                    category: s(p, "category"),
+                };
+                let rows = self.storage.list_threads(&q).map_err(|e| e.to_string())?;
                 Ok(serde_json::to_value(rows).unwrap())
             }
             "get_thread" => {
@@ -181,18 +229,77 @@ impl Engine {
                 Ok(Value::Null)
             }
             "counts" => {
-                let (unread, starred) = self.storage.counts().map_err(|e| e.to_string())?;
-                Ok(json!({"inbox_unread": unread, "starred": starred}))
+                let counts = self.storage.counts(&s(p, "account_id")).map_err(|e| e.to_string())?;
+                Ok(serde_json::to_value(counts).unwrap())
+            }
+            // Archive, delete (to Trash) and move wait UNDO_WINDOW seconds
+            // before reaching the server; "undo" takes the last one back.
+            "move" | "delete" if !(method == "delete" && self.in_trash(p)) => {
+                let dest = if method == "delete" { "trash".to_string() } else { s(p, "folder") };
+                if !matches!(dest.as_str(), "inbox" | "archive" | "trash") {
+                    return Err(format!("Cannot move to {}", dest));
+                }
+                // "undo": false (gist-mcp) pushes at once and leaves Undo alone.
+                let undoable = p.get("undo").and_then(Value::as_bool).unwrap_or(true);
+                let ready_at = if undoable { chrono::Utc::now().timestamp() + UNDO_WINDOW } else { 0 };
+                let (mut items, mut accounts) = (Vec::new(), Vec::new());
+                for id in ids_of(p)? {
+                    let msg = self.message(&id)?;
+                    if msg.folder == dest {
+                        continue;
+                    }
+                    self.storage.move_local(&id, &dest).map_err(|e| e.to_string())?;
+                    let mut op = None;
+                    if msg.remote_uid > 0 {
+                        op = Some(
+                            self.storage
+                                .enqueue_op_at(&msg.account_id, "move", &msg.folder, msg.remote_uid, &dest, ready_at)
+                                .map_err(|e| e.to_string())?,
+                        );
+                        if !accounts.contains(&msg.account_id) {
+                            accounts.push(msg.account_id.clone());
+                        }
+                    }
+                    items.push((id, msg.folder, msg.remote_uid, op));
+                }
+                let moved = items.len();
+                if !undoable {
+                    for id in &accounts {
+                        self.spawn_sync(id);
+                    }
+                    return Ok(json!({"moved": moved}));
+                }
+                *self.last_undo.lock().unwrap() = Some(Undo::Moved { items });
+                self.sync_after_window(accounts);
+                Ok(json!({"moved": moved, "undo_seconds": UNDO_WINDOW}))
+            }
+            "undo" => self.undo(),
+            "snooze" => {
+                // until: Unix time; 0 brings the conversation back now.
+                let until = p.get("until").and_then(Value::as_i64).ok_or("Missing until")?;
+                let ids = ids_of(p)?;
+                let undoable = p.get("undo").and_then(Value::as_bool).unwrap_or(true);
+                let before = ids
+                    .iter()
+                    .map(|id| Ok((id.clone(), self.storage.snoozed_until(id).map_err(|e| e.to_string())?)))
+                    .collect::<Result<Vec<_>, String>>()?;
+                self.storage.set_snooze(&ids, until).map_err(|e| e.to_string())?;
+                if undoable {
+                    *self.last_undo.lock().unwrap() = Some(Undo::Snoozed { items: before });
+                }
+                Ok(Value::Null)
+            }
+            "cancel_send" => {
+                let request_id = s(p, "request_id");
+                if !self.pending_sends.lock().unwrap().contains(&request_id) {
+                    return Err("The message has already been sent.".into());
+                }
+                self.cancelled_sends.lock().unwrap().insert(request_id);
+                Ok(Value::Null)
             }
             // These act on "id", or on every message of "ids" (a conversation).
             "set_read" | "set_starred" | "move" | "delete" if p.get("ids").is_some() => {
-                let ids: Vec<String> = p["ids"]
-                    .as_array()
-                    .ok_or("ids must be a list")?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect();
-                for id in ids {
+                for id in ids_of(p)? {
                     let mut one = p.clone();
                     one.as_object_mut().unwrap().remove("ids");
                     one["id"] = json!(id);
@@ -239,11 +346,40 @@ impl Engine {
                 self.check_attachments(&out)?;
                 let me = Arc::clone(self);
                 let request_id = s(p, "request_id");
-                thread::spawn(move || match me.send_now(&account, &out) {
-                    Ok(()) => me.emit(json!({"event": "send_finished", "request_id": request_id})),
-                    Err(e) => me.emit(json!({"event": "send_error", "request_id": request_id, "error": e})),
+                // Held back for a few seconds so "cancel_send" can still stop it.
+                let delay = p
+                    .get("undo_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| self.undo_send_seconds())
+                    .min(30);
+                if delay > 0 {
+                    self.pending_sends.lock().unwrap().insert(request_id.clone());
+                }
+                thread::spawn(move || {
+                    if delay > 0 {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(delay);
+                        while std::time::Instant::now() < deadline
+                            && !me.cancelled_sends.lock().unwrap().contains(&request_id)
+                            && !me.shutdown.load(Ordering::SeqCst)
+                        {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        // Leaving pending_sends and checking for a cancel happen
+                        // together, so cancel_send either wins or is refused.
+                        let mut pending = me.pending_sends.lock().unwrap();
+                        pending.remove(&request_id);
+                        if me.cancelled_sends.lock().unwrap().remove(&request_id) {
+                            drop(pending);
+                            me.emit(json!({"event": "send_cancelled", "request_id": request_id}));
+                            return;
+                        }
+                    }
+                    match me.send_now(&account, &out) {
+                        Ok(()) => me.emit(json!({"event": "send_finished", "request_id": request_id})),
+                        Err(e) => me.emit(json!({"event": "send_error", "request_id": request_id, "error": e})),
+                    }
                 });
-                Ok(Value::Null)
+                Ok(json!({"undo_seconds": delay}))
             }
             "ai" => {
                 let me = Arc::clone(self);
@@ -269,6 +405,11 @@ impl Engine {
                     "ai_has_key": keys,
                     "notify_mode": Some(get("notify.mode")).filter(|m| !m.is_empty()).unwrap_or_else(|| "all".into()),
                     "signature_name": get("signature.name"),
+                    "inbox_split": get("inbox.split") != "0",
+                    "mcp_allow_changes": get("mcp.allow_changes") != "0",
+                    "mcp_allow_send": get("mcp.allow_send") == "1",
+                    "mcp_accounts": get("mcp.accounts"),
+                    "undo_send_seconds": self.undo_send_seconds(),
                     "google_client_id": get("oauth.google.client_id"),
                     "google_client_secret_set": !get("oauth.google.client_secret").is_empty(),
                     "microsoft_client_id": get("oauth.microsoft.client_id"),
@@ -297,6 +438,112 @@ impl Engine {
             }
             "oauth_begin" => self.oauth_begin(p),
             other => Err(format!("Unknown method {}", other)),
+        }
+    }
+
+    /// True when the message ("id", or the first of "ids") is in Trash:
+    /// deleting it there is permanent and cannot be undone.
+    fn in_trash(&self, p: &Value) -> bool {
+        ids_of(p)
+            .ok()
+            .and_then(|ids| ids.into_iter().next())
+            .and_then(|id| self.message(&id).ok())
+            .is_some_and(|m| m.folder == "trash")
+    }
+
+    fn undo(self: &Arc<Self>) -> Result<Value, String> {
+        let Some(last) = self.last_undo.lock().unwrap().take() else {
+            return Err("Nothing to undo.".into());
+        };
+        match last {
+            Undo::Moved { items } => {
+                let mut late = 0;
+                for (id, folder, uid, op) in &items {
+                    let held = match op {
+                        Some(op) => self.storage.cancel_ops(&[*op]).map_err(|e| e.to_string())?,
+                        None => true,
+                    };
+                    if held {
+                        self.storage.restore_location(id, folder, *uid).map_err(|e| e.to_string())?;
+                    } else {
+                        late += 1;
+                    }
+                }
+                if late > 0 {
+                    return Err("Too late to undo: the change already reached the server.".into());
+                }
+                Ok(json!({"undone": "move", "count": items.len()}))
+            }
+            Undo::Snoozed { items } => {
+                for (id, until) in &items {
+                    self.storage.set_snooze(std::slice::from_ref(id), *until).map_err(|e| e.to_string())?;
+                }
+                Ok(json!({"undone": "snooze", "count": items.len()}))
+            }
+        }
+    }
+
+    /// Pushes delayed changes once their undo window has passed.
+    fn sync_after_window(self: &Arc<Self>, accounts: Vec<String>) {
+        if accounts.is_empty() {
+            return;
+        }
+        let me = Arc::clone(self);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(UNDO_WINDOW as u64 + 1));
+            if me.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            for id in accounts {
+                me.spawn_sync(&id);
+            }
+        });
+    }
+
+    fn undo_send_seconds(&self) -> u64 {
+        self.storage
+            .get_setting("send.undo_seconds")
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(UNDO_SEND_SECONDS)
+    }
+
+    /// Brings snoozed conversations back when they are due: newest message
+    /// marked unread, announced like new mail.
+    fn start_snooze_timer(self: &Arc<Self>) {
+        if self.snooze_timer.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = Arc::clone(self);
+        thread::spawn(move || {
+            while !me.shutdown.load(Ordering::SeqCst) {
+                me.wake_snoozed();
+                for _ in 0..30 {
+                    if me.shutdown.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
+    }
+
+    pub fn wake_snoozed(self: &Arc<Self>) {
+        let Ok(due) = self.storage.wake_due(chrono::Utc::now().timestamp()) else { return };
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for m in due.into_iter().filter(|m| m.folder == "inbox") {
+            if !seen.insert(m.thread_id.clone()) {
+                continue; // one per conversation: due is newest first
+            }
+            let _ = self.set_flag(&json!({"id": m.id, "read": false}), "is_unread", "flag_seen", |b| !b, "read");
+            items.push(json!({"id": m.id, "sender": m.sender_name, "sender_email": m.sender_email,
+                              "subject": m.subject, "snippet": m.snippet, "important": true,
+                              "account_id": m.account_id}));
+        }
+        if !items.is_empty() {
+            self.emit(json!({"event": "snooze_woke", "messages": items}));
         }
     }
 
@@ -426,6 +673,9 @@ impl Engine {
     // ------------------------------------------------------------------ sync
 
     pub fn spawn_sync(self: &Arc<Self>, account_id: &str) {
+        if !self.background_sync.load(Ordering::SeqCst) {
+            return;
+        }
         let me = Arc::clone(self);
         let id = account_id.to_string();
         thread::spawn(move || me.sync_blocking(&id));
@@ -699,6 +949,11 @@ impl Engine {
 
     /// The message with its full content, downloading the rest first if it was
     /// synced as a preview. Blocks on the network for partial messages.
+    /// A stored message with its full text, downloaded first if needed.
+    pub fn full_message(&self, id: &str) -> Result<Message, String> {
+        self.ensure_full(self.message(id)?)
+    }
+
     fn ensure_full(&self, msg: Message) -> Result<Message, String> {
         if !msg.partial {
             return Ok(msg);
@@ -754,11 +1009,11 @@ impl Engine {
         let msg = self.message(id)?;
         let trusted = self.trusted_senders().contains(&msg.sender_email.to_lowercase());
         let allow = allow_remote || trusted;
-        let (html, has_remote) = if msg.body_html.trim().is_empty() {
-            (String::new(), false)
+        let (html, has_remote, trackers) = if msg.body_html.trim().is_empty() {
+            (String::new(), false, Vec::new())
         } else {
             let r = render::sanitize(&msg.body_html, allow, self.inline_images(&msg));
-            (r.html, r.has_remote)
+            (r.html, r.has_remote, r.trackers)
         };
         let attachments: Vec<Value> = self
             .storage
@@ -773,6 +1028,8 @@ impl Engine {
             "body": msg.body,
             "html": html,
             "has_remote": has_remote,
+            "trackers": trackers,
+            "list_unsubscribe": msg.list_unsubscribe,
             "remote_allowed": allow,
             "sender_trusted": trusted,
             "attachments": attachments,
@@ -933,6 +1190,11 @@ fn is_allowed_setting(key: &str) -> bool {
         "ai.provider"
             | "notify.mode"
             | "signature.name"
+            | "send.undo_seconds"
+            | "inbox.split"
+            | "mcp.allow_changes"
+            | "mcp.allow_send"
+            | "mcp.accounts"
             | "oauth.google.client_id"
             | "oauth.google.client_secret"
             | "oauth.microsoft.client_id"
@@ -992,11 +1254,10 @@ mod tests {
 
         let ops = e.storage.pending_ops("a").unwrap();
         let summary: Vec<(String, String)> = ops.iter().map(|o| (o.op.clone(), o.arg.clone())).collect();
-        assert_eq!(summary, vec![
-            ("flag_seen".into(), "1".into()),
-            ("flag_flagged".into(), "1".into()),
-            ("move".into(), "archive".into()),
-        ]);
+        // The move waits out its undo window before it is pushed.
+        assert_eq!(summary, vec![("flag_seen".into(), "1".into()), ("flag_flagged".into(), "1".into())]);
+        let held = e.storage.next_op_ready_at().unwrap().expect("move is queued");
+        assert!(held > chrono::Utc::now().timestamp());
         let stored = e.storage.get_message("m1").unwrap().unwrap();
         assert!(!stored.is_unread && stored.is_starred);
         assert_eq!(stored.folder, "archive");
@@ -1006,6 +1267,135 @@ mod tests {
         e.storage.move_local("m1", "trash").unwrap();
         e.call("delete", &json!({"id": "m1"})).unwrap();
         assert!(e.storage.get_message("m1").unwrap().is_none());
+    }
+
+    fn account(e: &Arc<Engine>, id: &str) {
+        e.storage
+            .save_account(&Account {
+                id: id.into(), name: id.into(), email: format!("{}@x.io", id), imap_host: "127.0.0.1".into(),
+                imap_port: 1, smtp_host: "127.0.0.1".into(), smtp_port: 1, username: id.into(),
+                auth: AuthKind::Password, color: String::new(),
+            })
+            .unwrap();
+    }
+
+    fn mail(id: &str, account: &str, uid: u32, ts: i64, bulk: bool) -> Message {
+        Message {
+            id: id.into(), account_id: account.into(), remote_uid: uid, folder: "inbox".into(), is_unread: true,
+            message_id: format!("<{}@x>", id), subject: format!("Subject {}", id), sender_email: format!("{}@people.example", id),
+            date_ts: ts, bulk, ..Default::default()
+        }
+    }
+
+    fn subjects(v: &Value) -> Vec<String> {
+        v.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn inbox_splits_people_from_lists_and_by_account() {
+        let e = engine();
+        account(&e, "a");
+        account(&e, "b");
+        e.storage.insert_local(&mail("person", "a", 1, 300, false), &[], None).unwrap();
+        e.storage.insert_local(&mail("news", "a", 2, 200, true), &[], None).unwrap();
+        let mut alert = mail("alert", "b", 3, 100, true);
+        alert.is_important = true; // a security notice from a machine
+        e.storage.insert_local(&alert, &[], None).unwrap();
+
+        let list = |p: Value| subjects(&e.call("list_threads", &p).unwrap());
+        assert_eq!(list(json!({"folder": "inbox"})), ["person", "news", "alert"]);
+        assert_eq!(list(json!({"folder": "inbox", "category": "important"})), ["person", "alert"]);
+        assert_eq!(list(json!({"folder": "inbox", "category": "other"})), ["news"]);
+        assert_eq!(list(json!({"folder": "inbox", "account_id": "b"})), ["alert"]);
+        assert_eq!(list(json!({"folder": "inbox", "account_id": "a", "category": "other"})), ["news"]);
+
+        let c = e.call("counts", &json!({})).unwrap();
+        assert_eq!((c["inbox_unread"].as_i64(), c["important_unread"].as_i64(), c["other_unread"].as_i64()), (Some(3), Some(2), Some(1)));
+        assert_eq!(e.call("counts", &json!({"account_id": "a"})).unwrap()["inbox_unread"], 2);
+    }
+
+    #[test]
+    fn snooze_hides_until_due_or_a_reply_arrives() {
+        let e = engine();
+        account(&e, "a");
+        e.storage.insert_local(&mail("m1", "a", 0, 100, false), &[], None).unwrap();
+        e.storage.insert_local(&mail("m2", "a", 0, 50, false), &[], None).unwrap();
+        let later = chrono::Utc::now().timestamp() + 3600;
+        e.call("snooze", &json!({"ids": ["m1"], "until": later})).unwrap();
+
+        let inbox = || subjects(&e.call("list_threads", &json!({"folder": "inbox"})).unwrap());
+        assert_eq!(inbox(), ["m2"]);
+        let snoozed = e.call("list_threads", &json!({"folder": "snoozed"})).unwrap();
+        assert_eq!(subjects(&snoozed), ["m1"]);
+        assert_eq!(snoozed[0]["snoozed_until"], later);
+        assert_eq!(e.call("counts", &json!({})).unwrap()["snoozed"], 1);
+        assert_eq!(e.call("counts", &json!({})).unwrap()["inbox_unread"], 1, "snoozed mail is not counted");
+
+        // Undo puts it back.
+        e.call("undo", &json!({})).unwrap();
+        assert_eq!(inbox(), ["m1", "m2"]);
+
+        // Due: it wakes at the top, unread, and is announced.
+        e.call("snooze", &json!({"ids": ["m2"], "until": later})).unwrap();
+        e.storage.set_flag("m2", "is_unread", false).unwrap();
+        e.storage.set_snooze(&["m2".to_string()], chrono::Utc::now().timestamp() - 1).unwrap();
+        e.wake_snoozed();
+        assert_eq!(inbox(), ["m2", "m1"], "woken mail sorts by when it woke");
+        assert!(e.storage.get_message("m2").unwrap().unwrap().is_unread);
+
+        // A new message in a snoozed conversation brings it back at once.
+        e.call("snooze", &json!({"ids": ["m1"], "until": later})).unwrap();
+        let mut reply = mail("r1", "a", 9, chrono::Utc::now().timestamp() + 5, false);
+        reply.in_reply_to = "<m1@x>".into();
+        assert!(e.storage.upsert_synced(&reply, &[], None).unwrap());
+        assert_eq!(inbox(), ["r1", "m2"]);
+        assert_eq!(e.call("counts", &json!({})).unwrap()["snoozed"], 0);
+    }
+
+    #[test]
+    fn archive_waits_for_undo_then_reaches_the_server() {
+        let e = engine();
+        account(&e, "a");
+        e.storage.insert_local(&mail("m1", "a", 7, 100, false), &[], None).unwrap();
+        e.storage.insert_local(&mail("m2", "a", 8, 90, false), &[], None).unwrap();
+
+        let r = e.call("move", &json!({"ids": ["m1", "m2"], "folder": "archive"})).unwrap();
+        assert_eq!(r["moved"], 2);
+        assert!(e.storage.pending_ops("a").unwrap().is_empty(), "held for the undo window");
+        assert_eq!(e.storage.get_message("m1").unwrap().unwrap().folder, "archive");
+
+        e.call("undo", &json!({})).unwrap();
+        let m1 = e.storage.get_message("m1").unwrap().unwrap();
+        assert_eq!((m1.folder.as_str(), m1.remote_uid), ("inbox", 7), "back where it was, server UID kept");
+        assert!(e.storage.next_op_ready_at().unwrap().is_none(), "nothing left to push");
+        assert!(e.call("undo", &json!({})).is_err(), "only the last change undoes");
+
+        // Not undone: pushed once the window has passed.
+        e.call("delete", &json!({"id": "m2"})).unwrap();
+        let ready_at = e.storage.next_op_ready_at().unwrap().unwrap();
+        assert!(ready_at > chrono::Utc::now().timestamp());
+        e.storage.enqueue_op("a", "flag_seen", "inbox", 1, "1").unwrap();
+        assert_eq!(e.storage.pending_ops("a").unwrap().len(), 1, "ready ops are pushed, held ones wait");
+    }
+
+    #[test]
+    fn a_send_can_be_taken_back_while_it_waits() {
+        let e = engine();
+        account(&e, "a");
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let tx = Mutex::new(tx);
+        e.set_emitter(Some(Arc::new(move |v: Value| {
+            let _ = tx.lock().unwrap().send(v);
+        })));
+        let r = e
+            .call("send", &json!({"account_id": "a", "request_id": "r1", "to": "b@x.io", "subject": "Hi",
+                                  "body": "Hello", "undo_seconds": 2}))
+            .unwrap();
+        assert_eq!(r["undo_seconds"], 2);
+        e.call("cancel_send", &json!({"request_id": "r1"})).unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ev["event"], "send_cancelled");
+        assert!(e.call("cancel_send", &json!({"request_id": "r1"})).is_err(), "nothing waiting any more");
     }
 
     #[test]

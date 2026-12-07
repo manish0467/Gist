@@ -30,6 +30,22 @@ void coreEventCallback(const char *eventJson) {
     QMetaObject::invokeMethod(b, [b, json]() { b->onCoreEvent(json); }, Qt::QueuedConnection);
 }
 
+// Up to two letters for a sender's avatar: "Mira Okafor" -> "MO".
+QString initialsOf(const QString &name, const QString &email) {
+    static const QRegularExpression words("[^\\s\"'(),.<>@]+");
+    QStringList parts;
+    for (auto it = words.globalMatch(name); it.hasNext();) {
+        const QString w = it.next().captured(0);
+        if (w.at(0).isLetterOrNumber())
+            parts << w;
+    }
+    if (parts.isEmpty())
+        return email.isEmpty() ? QStringLiteral("?") : email.left(1).toUpper();
+    if (parts.size() == 1)
+        return parts[0].left(1).toUpper();
+    return (parts.first().left(1) + parts.last().left(1)).toUpper();
+}
+
 QVariantMap toUi(const QJsonObject &o, const QHash<QString, QString> &accountColors) {
     QVariantMap m;
     m["id"] = o.value("id").toString();
@@ -55,6 +71,8 @@ QVariantMap toUi(const QJsonObject &o, const QHash<QString, QString> &accountCol
     m["references"] = o.value("references").toString();
     m["threadId"] = o.value("thread_id").toString();
     m["partialPreview"] = o.value("partial").toBool();
+    m["initials"] = initialsOf(o.value("sender_name").toString(), o.value("sender_email").toString());
+    m["bulk"] = o.value("bulk").toBool();
     // Conversation rows (list_threads) also say what holds for the whole
     // conversation.
     if (o.contains("count")) {
@@ -62,6 +80,10 @@ QVariantMap toUi(const QJsonObject &o, const QHash<QString, QString> &accountCol
         m["isUnread"] = o.value("unread").toBool();
         m["isStarred"] = o.value("starred").toBool();
         m["hasAttachments"] = o.value("attachments").toBool();
+        m["important"] = o.value("important").toBool();
+        const qint64 snoozed = qint64(o.value("snoozed_until").toDouble());
+        m["snoozedUntil"] = snoozed;
+        m["snoozedLabel"] = snoozed > 0 ? Backend::snoozeLabel(snoozed, QDateTime::currentDateTime()) : QString();
         QStringList ids;
         for (const auto &v : o.value("ids").toArray())
             ids.append(v.toString());
@@ -98,9 +120,13 @@ Backend::Backend(const QString &dataDir, QObject *parent) : QObject(parent) {
         "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
         "ActionInvoked", this, SLOT(onNotificationAction(uint, QString)));
 
-    const QJsonValue mode = call("get_settings").toObject().value("notify_mode");
-    if (mode.isString())
-        m_notifyMode = mode.toString();
+    const QJsonObject settings = call("get_settings").toObject();
+    if (settings.value("notify_mode").isString())
+        m_notifyMode = settings.value("notify_mode").toString();
+    m_splitInbox = settings.value("inbox_split").toBool(true);
+
+    m_undoTimer.setSingleShot(true);
+    connect(&m_undoTimer, &QTimer::timeout, this, &Backend::clearUndo);
 
     reloadAccounts();
     reloadThreads();
@@ -173,17 +199,26 @@ void Backend::reloadAccounts() {
     emit accountsChanged();
 }
 
+QHash<QString, QString> Backend::accountColors() const {
+    QHash<QString, QString> colors;
+    for (const auto &a : m_accounts)
+        colors.insert(a.toMap().value("id").toString(), a.toMap().value("color").toString());
+    return colors;
+}
+
+bool Backend::categoryShown() const {
+    return m_splitInbox && m_activeFolder == "inbox" && m_searchQuery.isEmpty();
+}
+
 void Backend::reloadThreads(const QString &keepId) {
     const QString selected = keepId.isEmpty() ? selectedRow().value("threadId").toString() : keepId;
     const QString previousThread = selectedRow().value("threadId").toString();
     const int previousIndex = m_selectedThreadIndex;
-
-    QHash<QString, QString> colors;
-    for (const auto &a : m_accounts)
-        colors.insert(a.toMap().value("id").toString(), a.toMap().value("color").toString());
+    const QHash<QString, QString> colors = accountColors();
 
     const QJsonValue list = call("list_threads", QJsonObject{
-        {"folder", m_activeFolder}, {"query", m_searchQuery}, {"limit", 1000}});
+        {"folder", m_activeFolder}, {"query", m_searchQuery}, {"limit", 1000},
+        {"account_id", m_activeAccount}, {"category", categoryShown() ? m_category : QString()}});
     m_threads.clear();
     for (const auto &v : list.toArray())
         m_threads.append(toUi(v.toObject(), colors));
@@ -238,9 +273,7 @@ void Backend::loadConversation(const QString &preferId) {
         m_openId.clear();
         return;
     }
-    QHash<QString, QString> colors;
-    for (const auto &a : m_accounts)
-        colors.insert(a.toMap().value("id").toString(), a.toMap().value("color").toString());
+    const QHash<QString, QString> colors = accountColors();
     const QJsonValue list = call("get_thread", QJsonObject{
         {"thread_id", row.value("threadId").toString()}, {"trash", m_activeFolder == "trash"}});
     for (const auto &v : list.toArray())
@@ -284,7 +317,8 @@ QStringList Backend::actionIds() const {
     for (const auto &v : m_conversation) {
         const QVariantMap m = v.toMap();
         const QString folder = m.value("folder").toString();
-        if (m_activeFolder == "starred" ? folder != "sent" && folder != "trash" : folder == m_activeFolder)
+        const QString shown = m_activeFolder == "snoozed" ? QStringLiteral("inbox") : m_activeFolder;
+        if (m_activeFolder == "starred" ? folder != "sent" && folder != "trash" : folder == shown)
             ids.append(m.value("id").toString());
     }
     if (ids.isEmpty())
@@ -293,10 +327,28 @@ QStringList Backend::actionIds() const {
 }
 
 void Backend::reloadCounts() {
-    const QJsonObject c = call("counts").toObject();
+    const QJsonObject c = call("counts", QJsonObject{{"account_id", m_activeAccount}}).toObject();
     m_unread = c.value("inbox_unread").toInt();
+    m_importantUnread = c.value("important_unread").toInt();
+    m_otherUnread = c.value("other_unread").toInt();
     m_starred = c.value("starred").toInt();
+    m_snoozed = c.value("snoozed").toInt();
     emit countsChanged();
+
+    // Each account's unread conversations, for the account switcher.
+    bool changed = false;
+    for (int i = 0; i < m_accounts.size(); ++i) {
+        QVariantMap a = m_accounts[i].toMap();
+        const int unread = call("counts", QJsonObject{{"account_id", a.value("id").toString()}})
+                               .toObject().value("inbox_unread").toInt();
+        if (a.value("unread").toInt() != unread || !a.contains("unread")) {
+            a["unread"] = unread;
+            m_accounts[i] = a;
+            changed = true;
+        }
+    }
+    if (changed)
+        emit accountsChanged();
 }
 
 QVariantMap Backend::currentThread() const {
@@ -349,6 +401,8 @@ void Backend::loadDetail(bool allowRemote) {
                 {"senderTrusted", d.value("sender_trusted").toBool()},
                 {"attachments", atts},
                 {"partial", d.value("partial").toBool()},
+                {"trackers", d.value("trackers").toVariant().toStringList()},
+                {"listUnsubscribe", d.value("list_unsubscribe").toString()},
                 {"loadError", QString()},
             };
         }
@@ -389,6 +443,7 @@ void Backend::setSearchQuery(const QString &query) {
         return;
     m_searchQuery = query;
     emit searchQueryChanged();
+    emit categoryChanged();
     m_selectedThreadIndex = 0;
     reloadThreads(kSelectByPosition); // select the first match
 }
@@ -399,6 +454,35 @@ void Backend::selectFolder(const QString &folder) {
     m_activeFolder = folder;
     m_selectedThreadIndex = 0;
     emit activeFolderChanged();
+    emit categoryChanged();
+    reloadThreads(kSelectByPosition);
+}
+
+void Backend::selectAccount(const QString &id) {
+    if (m_activeAccount == id)
+        return;
+    m_activeAccount = id;
+    m_selectedThreadIndex = 0;
+    emit activeAccountChanged();
+    reloadThreads(kSelectByPosition);
+    reloadCounts();
+}
+
+void Backend::selectAccountAt(int index) {
+    if (index < 0) {
+        selectAccount({});
+        return;
+    }
+    if (index < m_accounts.size())
+        selectAccount(m_accounts[index].toMap().value("id").toString());
+}
+
+void Backend::setCategory(const QString &category) {
+    if (m_category == category || (category != "important" && category != "other"))
+        return;
+    m_category = category;
+    m_selectedThreadIndex = 0;
+    emit categoryChanged();
     reloadThreads(kSelectByPosition);
 }
 
@@ -529,14 +613,182 @@ void Backend::moveCurrent(const char *method, const QString &folder, const QStri
     const QStringList ids = actionIds();
     if (ids.isEmpty())
         return;
+    m_lastActedIds = ids;
     QString err;
     QJsonObject p{{"ids", QJsonArray::fromStringList(ids)}};
     if (!folder.isEmpty())
         p["folder"] = folder;
-    call(method, p, &err);
-    setStatus(err.isEmpty() ? status : err);
+    const QJsonObject r = call(method, p, &err).toObject();
+    if (!err.isEmpty())
+        setStatus(err);
+    else if (r.contains("undo_seconds"))
+        offerUndo(status, r.value("undo_seconds").toInt());
+    else
+        setStatus(status);
     reloadThreads(kSelectByPosition);
     reloadCounts();
+}
+
+void Backend::offerUndo(const QString &label, int seconds) {
+    m_undoLabel = label;
+    m_undoIsSend = false;
+    setStatus(label);
+    // Gone a moment before the change is pushed, so Undo never races it.
+    m_undoTimer.start(qMax(1, seconds - 1) * 1000);
+    emit undoChanged();
+}
+
+void Backend::clearUndo() {
+    m_undoTimer.stop();
+    if (m_undoLabel.isEmpty())
+        return;
+    m_undoLabel.clear();
+    m_undoIsSend = false;
+    emit undoChanged();
+}
+
+void Backend::undo() {
+    if (m_undoLabel.isEmpty())
+        return;
+    QString err;
+    if (m_undoIsSend) {
+        call("cancel_send", QJsonObject{{"request_id", "send"}}, &err);
+        clearUndo();
+        if (!err.isEmpty())
+            setStatus(err);
+        return; // send_cancelled reopens the composer
+    }
+    const QJsonObject r = call("undo", {}, &err).toObject();
+    clearUndo();
+    setStatus(err.isEmpty() ? tr("Undone") : err);
+    // Show the conversation again where it came back.
+    const QStringList ids = m_lastActedIds;
+    reloadThreads(ids.isEmpty() ? QString() : ids.first());
+    reloadCounts();
+    Q_UNUSED(r);
+}
+
+QVariantList Backend::snoozePresets(const QDateTime &now) {
+    QVariantList out;
+    auto add = [&](const QString &label, const QDateTime &when) {
+        out.append(QVariantMap{{"label", label},
+                               {"when", QLocale().toString(when, when.date() == now.date() ? "HH:mm" : "ddd HH:mm")},
+                               {"until", when.toSecsSinceEpoch()}});
+    };
+    const QDate today = now.date();
+    // In three hours, on the hour, if that is still the working day.
+    QDateTime later = now.addSecs(3 * 3600);
+    later.setTime(QTime(later.time().hour(), 0));
+    if (now.time() < QTime(6, 0))
+        add(tr("This morning"), QDateTime(today, QTime(8, 0)));
+    else if (later.date() == today && later.time().hour() <= 20)
+        add(tr("Later today"), later);
+    if (now.time() < QTime(17, 0))
+        add(tr("This evening"), QDateTime(today, QTime(18, 0)));
+    add(tr("Tomorrow"), QDateTime(today.addDays(1), QTime(8, 0)));
+    const int dow = today.dayOfWeek(); // Monday 1 … Sunday 7
+    if (dow <= 4)
+        add(tr("This weekend"), QDateTime(today.addDays(6 - dow), QTime(9, 0)));
+    add(tr("Next week"), QDateTime(today.addDays(8 - dow), QTime(8, 0)));
+    return out;
+}
+
+QString Backend::snoozeLabel(qint64 until, const QDateTime &now) {
+    const QDateTime when = QDateTime::fromSecsSinceEpoch(until).toLocalTime();
+    const qint64 days = now.date().daysTo(when.date());
+    if (days == 0)
+        return QLocale().toString(when, "HH:mm");
+    if (days == 1)
+        return tr("tomorrow %1").arg(QLocale().toString(when, "HH:mm"));
+    if (days > 1 && days < 7)
+        return QLocale().toString(when, "ddd HH:mm");
+    return QLocale().toString(when, "d MMM");
+}
+
+QVariantList Backend::snoozeChoices() const {
+    return snoozePresets(QDateTime::currentDateTime());
+}
+
+void Backend::snoozeCurrent(qint64 until) {
+    const QStringList ids = actionIds();
+    if (ids.isEmpty())
+        return;
+    QString err;
+    call("snooze", QJsonObject{{"ids", QJsonArray::fromStringList(ids)}, {"until", until}}, &err);
+    m_lastActedIds = ids;
+    if (!err.isEmpty())
+        setStatus(err);
+    else
+        offerUndo(tr("Snoozed until %1").arg(snoozeLabel(until, QDateTime::currentDateTime())), 10);
+    reloadThreads(kSelectByPosition);
+    reloadCounts();
+}
+
+void Backend::unsnoozeCurrent() {
+    const QStringList ids = actionIds();
+    if (ids.isEmpty())
+        return;
+    call("snooze", QJsonObject{{"ids", QJsonArray::fromStringList(ids)}, {"until", 0}});
+    setStatus(tr("Back in the Inbox"));
+    reloadThreads(kSelectByPosition);
+    reloadCounts();
+}
+
+QVariantList Backend::quickSearch(const QString &query) const {
+    QVariantList out;
+    if (query.trimmed().size() < 2)
+        return out;
+    const QHash<QString, QString> colors = accountColors();
+    const QJsonValue list = call("list_threads", QJsonObject{
+        {"folder", "all"}, {"query", query.trimmed()}, {"limit", 8}, {"account_id", m_activeAccount}});
+    for (const auto &v : list.toArray())
+        out.append(toUi(v.toObject(), colors));
+    return out;
+}
+
+void Backend::openResult(const QVariantMap &row) {
+    QString folder = row.value("folder").toString();
+    if (folder == "inbox" && row.value("snoozedUntil").toLongLong() > 0)
+        folder = "snoozed";
+    if (folder.isEmpty())
+        folder = "inbox";
+    m_searchQuery.clear();
+    emit searchQueryChanged();
+    m_activeFolder = folder;
+    emit activeFolderChanged();
+    if (folder == "inbox")
+        m_category = row.value("important").toBool() ? "important" : "other";
+    emit categoryChanged();
+    reloadThreads(row.value("id").toString());
+}
+
+QString Backend::unsubscribeLink(const QString &header) {
+    static const QRegularExpression entry("<([^>]+)>");
+    QString mail;
+    for (auto it = entry.globalMatch(header); it.hasNext();) {
+        const QString link = it.next().captured(1).trimmed();
+        if (link.startsWith("https://", Qt::CaseInsensitive) || link.startsWith("http://", Qt::CaseInsensitive))
+            return link;
+        if (mail.isEmpty() && link.startsWith("mailto:", Qt::CaseInsensitive))
+            mail = link;
+    }
+    return mail;
+}
+
+QString Backend::unsubscribeCurrent() {
+    const QString link = unsubscribeLink(currentThread().value("listUnsubscribe").toString());
+    QString err;
+    if (link.isEmpty())
+        err = tr("This sender doesn't offer a way to unsubscribe.");
+    else if (link.startsWith("mailto:", Qt::CaseInsensitive))
+        emit mailtoRequested(link);
+    else if (!QDesktopServices::openUrl(QUrl(link)))
+        err = tr("No browser to open %1").arg(link);
+    else
+        setStatus(tr("Opened the unsubscribe page in your browser"));
+    if (!err.isEmpty())
+        setStatus(err);
+    return err;
 }
 
 void Backend::archiveCurrent() {
@@ -770,11 +1022,19 @@ QString Backend::sendMail(const QVariantMap &mail) {
     }
     p["forward"] = forward;
     QString err;
-    call("send", p, &err);
+    const QJsonObject r = call("send", p, &err).toObject();
     if (!err.isEmpty())
         return err;
     m_sending = true;
     emit isSendingChanged();
+    const int delay = r.value("undo_seconds").toInt();
+    if (delay > 0) {
+        m_undoLabel = tr("Sending…");
+        m_undoIsSend = true;
+        m_undoTimer.start(delay * 1000);
+        emit undoChanged();
+        emit sendQueued();
+    }
     setStatus(tr("Sending…"));
     return {};
 }
@@ -850,6 +1110,11 @@ QString Backend::saveSettings(const QVariantMap &settings) {
     call("set_settings", QJsonObject::fromVariantMap(settings), &err);
     if (err.isEmpty() && settings.contains("notify.mode"))
         m_notifyMode = settings.value("notify.mode").toString();
+    if (err.isEmpty() && settings.contains("inbox.split")) {
+        m_splitInbox = settings.value("inbox.split").toString() != "0";
+        emit categoryChanged();
+        reloadThreads(kSelectByPosition);
+    }
     return err;
 }
 
@@ -928,7 +1193,19 @@ void Backend::onCoreEvent(const QString &eventJson) {
             m_aiError = o.value("error").toString();
         }
         emit aiChanged();
+    } else if (event == "send_cancelled") {
+        m_sending = false;
+        emit isSendingChanged();
+        clearUndo();
+        setStatus(tr("Not sent. The message is back in the composer."));
+        emit sendCancelled();
+    } else if (event == "snooze_woke") {
+        notifyNewMail(o);
+        reloadThreads();
+        reloadCounts();
     } else if (event == "send_finished") {
+        if (m_undoIsSend)
+            clearUndo();
         m_sending = false;
         emit isSendingChanged();
         setStatus(tr("Message sent"));
@@ -936,6 +1213,8 @@ void Backend::onCoreEvent(const QString &eventJson) {
         // A reply joins its conversation in every folder.
         reloadThreads();
     } else if (event == "send_error") {
+        if (m_undoIsSend)
+            clearUndo();
         m_sending = false;
         emit isSendingChanged();
         setStatus(o.value("error").toString());
@@ -1020,8 +1299,70 @@ void Backend::onNotificationAction(uint id, const QString &action) {
         m_activeFolder = "inbox";
         emit activeFolderChanged();
     }
-    reloadThreads(messageId);
+    revealMessage(messageId);
     emit activateRequested();
+}
+
+void Backend::revealMessage(const QString &id) {
+    auto shown = [this, &id]() { return selectedRow().value("ids").toStringList().contains(id); };
+    reloadThreads(id);
+    if (shown())
+        return;
+    // Hidden by the account filter or on the other side of the Inbox.
+    if (!m_activeAccount.isEmpty()) {
+        m_activeAccount.clear();
+        emit activeAccountChanged();
+        reloadCounts();
+        reloadThreads(id);
+    }
+    if (!shown() && categoryShown()) {
+        m_category = m_category == "important" ? "other" : "important";
+        emit categoryChanged();
+        reloadThreads(id);
+    }
+    if (!shown() && m_activeFolder == "inbox") {
+        m_activeFolder = "snoozed";
+        emit activeFolderChanged();
+        emit categoryChanged();
+        reloadThreads(id);
+    }
+}
+
+void Backend::Refresh() {
+    reloadAccounts();
+    reloadThreads();
+    reloadCounts();
+    call("sync");
+}
+
+void Backend::Draft(const QString &json) {
+    const QJsonObject d = QJsonDocument::fromJson(json.toUtf8()).object();
+    emit activateRequested();
+    const QString replyTo = d.value("reply_to").toString();
+    if (replyTo.isEmpty()) {
+        emit draftRequested(QVariantMap{
+            {"accountId", d.value("account_id").toString()}, {"to", d.value("to").toString()},
+            {"cc", d.value("cc").toString()}, {"subject", d.value("subject").toString()},
+            {"body", d.value("body").toString()}});
+        return;
+    }
+    // Show the message being answered, then reply from it as R would.
+    if (!m_searchQuery.isEmpty()) {
+        m_searchQuery.clear();
+        emit searchQueryChanged();
+    }
+    const QString folder = d.value("folder").toString(QStringLiteral("inbox"));
+    if (m_activeFolder != folder) {
+        m_activeFolder = folder;
+        emit activeFolderChanged();
+        emit categoryChanged();
+    }
+    revealMessage(replyTo);
+    if (m_openId != replyTo) {
+        setStatus(tr("Could not find the message to reply to."));
+        return;
+    }
+    emit replyRequested(d.value("reply_all").toBool(), d.value("body").toString());
 }
 
 void Backend::Open(const QString &link) {

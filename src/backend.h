@@ -5,6 +5,7 @@
 #include <QJsonValue>
 #include <QHash>
 #include <QSet>
+#include <QTimer>
 #include <QUrl>
 #include <QObject>
 #include <QString>
@@ -22,6 +23,19 @@ class Backend : public QObject {
     Q_PROPERTY(QString activeFolder READ activeFolder NOTIFY activeFolderChanged)
     Q_PROPERTY(int unreadCount READ unreadCount NOTIFY countsChanged)
     Q_PROPERTY(int starredCount READ starredCount NOTIFY countsChanged)
+    Q_PROPERTY(int snoozedCount READ snoozedCount NOTIFY countsChanged)
+    Q_PROPERTY(int importantUnread READ importantUnread NOTIFY countsChanged)
+    Q_PROPERTY(int otherUnread READ otherUnread NOTIFY countsChanged)
+    // The account shown, or "" for every account.
+    Q_PROPERTY(QString activeAccount READ activeAccount NOTIFY activeAccountChanged)
+    // The Inbox is split into "important" (people) and "other" (lists,
+    // newsletters, machines) unless splitInbox is off.
+    Q_PROPERTY(bool splitInbox READ splitInbox NOTIFY categoryChanged)
+    Q_PROPERTY(QString category READ category NOTIFY categoryChanged)
+    // True when the list shows one side of the split Inbox.
+    Q_PROPERTY(bool categoryShown READ categoryShown NOTIFY categoryChanged)
+    // What Undo would take back ("Moved to Archive"), or "" when nothing.
+    Q_PROPERTY(QString undoLabel READ undoLabel NOTIFY undoChanged)
     Q_PROPERTY(QVariantList accounts READ accounts NOTIFY accountsChanged)
     Q_PROPERTY(bool hasAccounts READ hasAccounts NOTIFY accountsChanged)
     Q_PROPERTY(QVariantList threads READ threads NOTIFY threadsChanged)
@@ -49,6 +63,14 @@ public:
     QString activeFolder() const { return m_activeFolder; }
     int unreadCount() const { return m_unread; }
     int starredCount() const { return m_starred; }
+    int snoozedCount() const { return m_snoozed; }
+    int importantUnread() const { return m_importantUnread; }
+    int otherUnread() const { return m_otherUnread; }
+    QString activeAccount() const { return m_activeAccount; }
+    bool splitInbox() const { return m_splitInbox; }
+    QString category() const { return m_category; }
+    bool categoryShown() const;
+    QString undoLabel() const { return m_undoLabel; }
     QVariantList accounts() const { return m_accounts; }
     bool hasAccounts() const { return !m_accounts.isEmpty(); }
     QVariantList threads() const { return m_threads; }
@@ -73,6 +95,10 @@ public:
     Q_INVOKABLE void start();
 
     Q_INVOKABLE void selectFolder(const QString &folder);
+    // "" shows every account.
+    Q_INVOKABLE void selectAccount(const QString &id);
+    Q_INVOKABLE void selectAccountAt(int index); // -1: every account
+    Q_INVOKABLE void setCategory(const QString &category);
     Q_INVOKABLE void selectThread(int index);
     Q_INVOKABLE void nextThread();
     Q_INVOKABLE void previousThread();
@@ -86,6 +112,27 @@ public:
     Q_INVOKABLE void deleteCurrent();
     Q_INVOKABLE void moveCurrentToInbox();
     Q_INVOKABLE void refresh();
+    // Takes back the last archive, delete, move or snooze, or a message
+    // still waiting to be sent.
+    Q_INVOKABLE void undo();
+
+    // Snooze: hides the conversation from the Inbox until `until` (Unix time).
+    Q_INVOKABLE QVariantList snoozeChoices() const;
+    Q_INVOKABLE void snoozeCurrent(qint64 until);
+    Q_INVOKABLE void unsnoozeCurrent();
+    // The presets offered at `now`: label, when (a short date), until.
+    static QVariantList snoozePresets(const QDateTime &now);
+    static QString snoozeLabel(qint64 until, const QDateTime &now);
+
+    // The command palette's message results.
+    Q_INVOKABLE QVariantList quickSearch(const QString &query) const;
+    // Shows a quickSearch row in its folder with its message open.
+    Q_INVOKABLE void openResult(const QVariantMap &row);
+    // Opens the sender's unsubscribe page, or a composer for an unsubscribe
+    // address. Returns an error message, or "".
+    Q_INVOKABLE QString unsubscribeCurrent();
+    // Picks the link to use from a List-Unsubscribe header: https first.
+    static QString unsubscribeLink(const QString &header);
 
     // Reading
     Q_INVOKABLE void loadRemoteImages();
@@ -123,6 +170,13 @@ public:
 
 signals:
     void activeFolderChanged();
+    void activeAccountChanged();
+    void categoryChanged();
+    void undoChanged();
+    // A message waiting to be sent was taken back: the composer reopens.
+    void sendCancelled();
+    // Sending started with a delay: the composer can close.
+    void sendQueued();
     void accountsChanged();
     void threadsChanged();
     void countsChanged();
@@ -143,11 +197,21 @@ signals:
     void activateRequested();
     // A mailto: link to open in the composer.
     void mailtoRequested(const QString &link);
+    // A reply to the open message, with this text, to open in the composer.
+    void replyRequested(bool replyAll, const QString &body);
+    // A new message to open in the composer (accountId, to, cc, subject, body).
+    void draftRequested(const QVariantMap &draft);
 
 public slots:
     // Called by a second launch of Gist (gist-mail [mailto:link]) on the
     // running one: brings the window forward and opens the link, if any.
     Q_SCRIPTABLE void Open(const QString &link);
+    // Called by gist-mcp after it changed mail: show it and push it.
+    Q_SCRIPTABLE void Refresh();
+    // Called by gist-mcp: opens a draft in the composer for the user to
+    // check and send. JSON with reply_to (a message id), reply_all, body;
+    // or account_id, to, cc, subject, body for a new message.
+    Q_SCRIPTABLE void Draft(const QString &json);
 
 private slots:
     void onNotificationAction(uint id, const QString &action);
@@ -173,6 +237,12 @@ private:
     void moveCurrent(const char *method, const QString &folder, const QString &status);
     void startAi(const QString &task, const QVariantMap &extra = {});
     void notifyNewMail(const QJsonObject &event);
+    void offerUndo(const QString &label, int seconds);
+    // Selects the conversation holding a message, switching away from an
+    // account filter or Inbox side that hides it.
+    void revealMessage(const QString &id);
+    void clearUndo();
+    QHash<QString, QString> accountColors() const;
 
     GistEngine *m_core = nullptr;
     QString m_activeFolder = "inbox";
@@ -185,6 +255,16 @@ private:
     QVariantMap m_detail; // body, html, attachments of the open message
     int m_unread = 0;
     int m_starred = 0;
+    int m_snoozed = 0;
+    int m_importantUnread = 0;
+    int m_otherUnread = 0;
+    QString m_activeAccount;
+    bool m_splitInbox = true;
+    QString m_category = "important";
+    QString m_undoLabel;
+    bool m_undoIsSend = false; // Undo cancels the pending send
+    QStringList m_lastActedIds;  // what the last undoable action moved
+    QTimer m_undoTimer;
 
     bool m_aiBusy = false;
     QString m_aiSummary, m_aiDraft, m_aiAnswer, m_aiError;

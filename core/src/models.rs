@@ -92,6 +92,14 @@ pub struct Message {
     /// The conversation this message belongs to (see Storage::assign_thread).
     #[serde(default)]
     pub thread_id: String,
+    /// Sent by a mailing list, newsletter or machine rather than a person
+    /// (List-Id, List-Unsubscribe, Precedence, Auto-Submitted, noreply@).
+    /// Such mail goes to "Other" unless it is important for another reason.
+    #[serde(default)]
+    pub bulk: bool,
+    /// The List-Unsubscribe header, as sent.
+    #[serde(default)]
+    pub list_unsubscribe: String,
 }
 
 /// One row of the conversation list: the newest message of the conversation
@@ -109,6 +117,11 @@ pub struct ThreadRow {
     /// The conversation's messages in this folder, newest first. Archive and
     /// delete act on these.
     pub ids: Vec<String>,
+    /// From a person, or important for another reason: the "Important" side
+    /// of the Inbox rather than "Other".
+    pub important: bool,
+    /// When a snoozed conversation comes back (Unix time), else 0.
+    pub snoozed_until: i64,
 }
 
 /// Metadata of one MIME attachment. `idx` is its position in mail-parser's

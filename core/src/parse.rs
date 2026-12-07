@@ -185,7 +185,18 @@ pub fn parse_message(
 
     let priority = parsed.header_raw("X-Priority").unwrap_or("").trim().to_string();
     let importance = parsed.header_raw("Importance").unwrap_or("").trim().to_lowercase();
-    let is_important = priority.starts_with('1') || priority.starts_with('2') || importance == "high";
+    let is_important = priority.starts_with('1')
+        || priority.starts_with('2')
+        || importance == "high"
+        || is_security_notice(&subject);
+    let list_unsubscribe = parsed.header_raw("List-Unsubscribe").unwrap_or("").trim().to_string();
+    let bulk = is_bulk(
+        &list_unsubscribe,
+        parsed.header_raw("List-Id").unwrap_or(""),
+        parsed.header_raw("Precedence").unwrap_or(""),
+        parsed.header_raw("Auto-Submitted").unwrap_or(""),
+        &sender_email,
+    );
 
     let refs = parsed
         .references()
@@ -224,6 +235,8 @@ pub fn parse_message(
             summary: String::new(),
             partial: false,
             thread_id: String::new(),
+            bulk,
+            list_unsubscribe,
         },
         attachments,
     })
@@ -352,5 +365,75 @@ Hallo! ünïcödé text that goes on. Ünïcödé repeated many times to exceed 
         assert_eq!((pdf.filename.as_str(), pdf.mime.as_str(), pdf.inline), ("receipt.pdf", "application/pdf", false));
         assert_eq!(attachment_bytes(RICH.as_bytes(), 1).unwrap(), b"%PDF-1.4\n");
         assert!(attachment_bytes(RICH.as_bytes(), 7).is_none());
+    }
+}
+
+/// Mail sent by a list, a newsletter or a machine rather than written by a
+/// person, judged from its headers and sender address.
+pub fn is_bulk(list_unsubscribe: &str, list_id: &str, precedence: &str, auto_submitted: &str, sender: &str) -> bool {
+    let precedence = precedence.trim().to_ascii_lowercase();
+    let auto = auto_submitted.trim().to_ascii_lowercase();
+    !list_unsubscribe.trim().is_empty()
+        || !list_id.trim().is_empty()
+        || matches!(precedence.as_str(), "bulk" | "list" | "junk")
+        || (!auto.is_empty() && auto != "no")
+        || is_automated_sender(sender)
+}
+
+/// is_bulk and the List-Unsubscribe header from a stored raw message, for
+/// mail synced before they were recorded. Reads the headers only.
+pub fn bulk_from_raw(raw: &[u8], sender: &str) -> Option<(bool, String)> {
+    let parsed = MessageParser::default().parse_headers(raw)?;
+    let unsubscribe = parsed.header_raw("List-Unsubscribe").unwrap_or("").trim().to_string();
+    let bulk = is_bulk(
+        &unsubscribe,
+        parsed.header_raw("List-Id").unwrap_or(""),
+        parsed.header_raw("Precedence").unwrap_or(""),
+        parsed.header_raw("Auto-Submitted").unwrap_or(""),
+        sender,
+    );
+    Some((bulk, unsubscribe))
+}
+
+/// noreply@, notifications@, newsletter@ and the like.
+pub fn is_automated_sender(email: &str) -> bool {
+    let local = email.split('@').next().unwrap_or("").to_ascii_lowercase();
+    let squashed: String = local.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    const MACHINES: [&str; 12] = [
+        "noreply", "donotreply", "notification", "notifications", "newsletter", "newsletters", "mailerdaemon",
+        "bounce", "bounces", "marketing", "digest", "updates",
+    ];
+    MACHINES.iter().any(|m| squashed == *m || squashed.starts_with("noreply") || squashed.starts_with("donotreply"))
+}
+
+/// Sign-in alerts, codes and password resets: from machines, but they matter.
+pub fn is_security_notice(subject: &str) -> bool {
+    let s = subject.to_lowercase();
+    const SIGNS: [&str; 16] = [
+        "security alert", "security code", "sign-in", "sign in", "signin", "login code", "log-in code",
+        "verification code", "verify your", "password reset", "reset your password", "one-time",
+        "two-factor", "2-step", "new login", "suspicious",
+    ];
+    SIGNS.iter().any(|w| s.contains(w))
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn people_lists_and_machines_are_told_apart() {
+        assert!(!is_bulk("", "", "", "", "mira@northwind.example"));
+        assert!(is_bulk("<https://x.example/u>", "", "", "", "news@x.example"));
+        assert!(is_bulk("", "<dev.lists.example>", "", "", "someone@x.example"));
+        assert!(is_bulk("", "", "Bulk", "", "someone@x.example"));
+        assert!(is_bulk("", "", "", "auto-generated", "ci@x.example"));
+        assert!(!is_bulk("", "", "", "no", "ci@x.example"));
+        assert!(is_bulk("", "", "", "", "no-reply@accounts.example"));
+        assert!(is_bulk("", "", "", "", "noreply.billing@x.example"));
+        assert!(!is_bulk("", "", "", "", "info@smallbakery.example"), "a real person might read info@");
+        assert!(is_security_notice("Security alert for your account"));
+        assert!(is_security_notice("Your verification code is 381920"));
+        assert!(!is_security_notice("Fieldnotes 48: tiling, tea and terminals"));
     }
 }

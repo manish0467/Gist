@@ -693,6 +693,7 @@ dependencies = [
  "ammonia",
  "base64 0.22.1",
  "chrono",
+ "dbus",
  "imap",
  "imap-proto",
  "keyring",

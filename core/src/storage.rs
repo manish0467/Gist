@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 /// Raw sources above this size are not kept; attachments of such messages are
 /// fetched from the server when opened.
@@ -11,12 +11,12 @@ pub const MAX_STORED_RAW: usize = 25 * 1024 * 1024;
 
 const MESSAGE_COLUMNS: &str = "id, account_id, remote_uid, message_id, in_reply_to, refs, sender_name, \
      sender_email, to_addrs, cc_addrs, subject, snippet, body, date, date_ts, folder, is_unread, \
-     is_starred, is_important, summary, body_html, has_attachments, partial, thread_id";
+     is_starred, is_important, summary, body_html, has_attachments, partial, thread_id, bulk, list_unsubscribe";
 
 /// Same shape as MESSAGE_COLUMNS without the (large) bodies, for list views.
 const LIST_COLUMNS: &str = "id, account_id, remote_uid, message_id, in_reply_to, refs, sender_name, \
      sender_email, to_addrs, cc_addrs, subject, snippet, '', date, date_ts, folder, is_unread, \
-     is_starred, is_important, summary, '', has_attachments, partial, thread_id";
+     is_starred, is_important, summary, '', has_attachments, partial, thread_id, bulk, list_unsubscribe";
 
 /// A queued change that still has to be pushed to the IMAP server.
 #[derive(Debug, Clone)]
@@ -30,6 +30,32 @@ pub struct PendingOp {
     pub uid: u32,
     /// Op argument: "1"/"0" for flags, destination logical folder for moves.
     pub arg: String,
+}
+
+/// What list_threads shows. `account` "" means every account; `category`
+/// is "important", "other" or "" for both.
+#[derive(Debug, Clone, Default)]
+pub struct ThreadQuery {
+    pub folder: String,
+    pub query: String,
+    pub limit: u32,
+    pub account: String,
+    pub category: String,
+}
+
+impl ThreadQuery {
+    pub fn folder(folder: &str) -> Self {
+        ThreadQuery { folder: folder.into(), limit: 500, ..Default::default() }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Counts {
+    pub inbox_unread: i64,
+    pub important_unread: i64,
+    pub other_unread: i64,
+    pub starred: i64,
+    pub snoozed: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -47,6 +73,8 @@ pub struct Storage {
 impl Storage {
     pub fn new(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
+        // The MCP server (gist-mcp) opens the same database next to the app.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         let legacy = Self::migrate(&conn)?;
         Ok(Self {
@@ -143,7 +171,13 @@ impl Storage {
                 thread_id TEXT NOT NULL DEFAULT '',
                 -- The subject without Re:/Fwd: (normalize_subject), to group
                 -- replies that lack In-Reply-To and References.
-                subject_key TEXT NOT NULL DEFAULT ''
+                subject_key TEXT NOT NULL DEFAULT '',
+                bulk INTEGER NOT NULL DEFAULT 0,
+                list_unsubscribe TEXT NOT NULL DEFAULT '',
+                -- Snoozed (kept on this computer only): hidden from the Inbox
+                -- until this Unix time. woke_at sorts it to the top after.
+                snoozed_until INTEGER NOT NULL DEFAULT 0,
+                woke_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_remote
                 ON messages(account_id, folder, remote_uid) WHERE remote_uid > 0;
@@ -181,7 +215,9 @@ impl Storage {
                 op TEXT NOT NULL,
                 folder TEXT NOT NULL,
                 uid INTEGER NOT NULL,
-                arg TEXT NOT NULL DEFAULT ''
+                arg TEXT NOT NULL DEFAULT '',
+                -- Not pushed before this Unix time: the undo window.
+                ready_at INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -243,7 +279,31 @@ impl Storage {
              CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(account_id, in_reply_to);
              CREATE INDEX IF NOT EXISTS idx_messages_subject ON messages(account_id, subject_key, date_ts);",
         )?;
+        // v6: Important/Other, unsubscribe links, snooze, undo window. Added
+        // before the v5 backfill below, which reads every list column.
+        let has_bulk: bool = conn
+            .query_row("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'bulk'", [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !has_bulk {
+            conn.execute_batch(
+                "ALTER TABLE messages ADD COLUMN bulk INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE messages ADD COLUMN list_unsubscribe TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE messages ADD COLUMN snoozed_until INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE messages ADD COLUMN woke_at INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            Self::backfill_origin(conn)?;
+        }
+        let has_ready: bool = conn
+            .query_row("SELECT 1 FROM pragma_table_info('pending_ops') WHERE name = 'ready_at'", [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !has_ready {
+            conn.execute_batch("ALTER TABLE pending_ops ADD COLUMN ready_at INTEGER NOT NULL DEFAULT 0;")?;
+        }
         Self::backfill_threads(conn)?;
+
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_messages_snoozed ON messages(snoozed_until) WHERE snoozed_until > 0;")?;
 
         conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))?;
         Ok(legacy)
@@ -349,6 +409,14 @@ impl Storage {
         }
 
         Self::insert(&conn, msg, attachments, raw)?;
+        if msg.folder == "inbox" {
+            // A new message brings a snoozed conversation back at once.
+            conn.execute(
+                "UPDATE messages SET snoozed_until = 0 WHERE snoozed_until > 0
+                   AND thread_id = (SELECT thread_id FROM messages WHERE id = ?1)",
+                [&msg.id],
+            )?;
+        }
         Ok(true)
     }
 
@@ -362,7 +430,8 @@ impl Storage {
         conn.execute(
             &format!(
                 "INSERT OR REPLACE INTO messages ({}, subject_key) VALUES
-                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+                  ?25, ?26, ?27)",
                 MESSAGE_COLUMNS
             ),
             params![
@@ -390,6 +459,8 @@ impl Storage {
                 msg.has_attachments,
                 msg.partial,
                 Self::assign_thread(conn, msg)?,
+                msg.bulk,
+                msg.list_unsubscribe,
                 normalize_subject(&msg.subject),
             ],
         )?;
@@ -584,20 +655,33 @@ impl Storage {
         Ok(())
     }
 
-    pub fn counts(&self) -> Result<(i64, i64)> {
+    /// Unread conversations in the Inbox (split into Important and Other)
+    /// and starred messages, for one account or all ("").
+    pub fn counts(&self, account: &str) -> Result<Counts> {
         let conn = self.conn.lock().unwrap();
-        let unread = conn.query_row(
-            // Conversations, as the Inbox lists them.
-            "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE folder = 'inbox' AND is_unread = 1",
-            [],
-            |r| r.get(0),
+        let now = chrono::Utc::now().timestamp();
+        // Conversations, as the Inbox lists them: snoozed ones are not shown.
+        let (important, other): (i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(imp), 0), COALESCE(SUM(1 - imp), 0) FROM (
+                 SELECT thread_id, MAX(is_important OR NOT bulk) AS imp FROM messages
+                 WHERE folder = 'inbox' AND (?1 = '' OR account_id = ?1)
+                 GROUP BY thread_id
+                 HAVING MAX(is_unread) = 1 AND MIN(snoozed_until > ?2) = 0)",
+            params![account, now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let starred = conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE is_starred = 1 AND folder != 'trash'",
-            [],
+            "SELECT COUNT(*) FROM messages WHERE is_starred = 1 AND folder != 'trash' AND (?1 = '' OR account_id = ?1)",
+            [account],
             |r| r.get(0),
         )?;
-        Ok((unread, starred))
+        let snoozed = conn.query_row(
+            "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE folder = 'inbox' AND snoozed_until > ?2
+               AND (?1 = '' OR account_id = ?1)",
+            params![account, now],
+            |r| r.get(0),
+        )?;
+        Ok(Counts { inbox_unread: important + other, important_unread: important, other_unread: other, starred, snoozed })
     }
 
     /// True when the account has sent mail to this address before.
@@ -644,6 +728,8 @@ impl Storage {
             has_attachments: row.get(21)?,
             partial: row.get(22)?,
             thread_id: row.get(23)?,
+            bulk: row.get(24)?,
+            list_unsubscribe: row.get(25)?,
         })
     }
 
@@ -723,6 +809,29 @@ impl Storage {
         }
     }
 
+    /// Fills in bulk and list_unsubscribe for mail stored before v6: from the
+    /// stored source where there is one, else from the sender address.
+    fn backfill_origin(conn: &Connection) -> Result<()> {
+        let rows: Vec<(String, String, Option<Vec<u8>>)> = {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.sender_email, r.raw FROM messages m LEFT JOIN raw_messages r ON r.message_id = m.id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<_>>()?
+        };
+        conn.execute_batch("BEGIN")?;
+        for (id, sender, raw) in rows {
+            let (bulk, unsubscribe) = raw
+                .and_then(|raw| crate::parse::bulk_from_raw(&raw, &sender))
+                .unwrap_or_else(|| (crate::parse::is_automated_sender(&sender), String::new()));
+            conn.execute(
+                "UPDATE messages SET bulk = ?2, list_unsubscribe = ?3 WHERE id = ?1",
+                params![id, bulk, unsubscribe],
+            )?;
+        }
+        conn.execute_batch("COMMIT")
+    }
+
     /// Groups messages stored before v5, oldest first so replies find the
     /// messages they answer.
     fn backfill_threads(conn: &Connection) -> Result<()> {
@@ -746,21 +855,30 @@ impl Storage {
     }
 
     /// The conversation list of a folder ("starred" and "all" work as in
-    /// get_messages). `query` keeps conversations with a matching message.
-    pub fn list_threads(&self, folder: &str, query: &str, limit: u32) -> Result<Vec<ThreadRow>> {
+    /// get_messages; "snoozed" lists snoozed Inbox conversations).
+    /// `query` keeps conversations with a matching message.
+    pub fn list_threads(&self, q: &ThreadQuery) -> Result<Vec<ThreadRow>> {
         let conn = self.conn.lock().unwrap();
-        let view = match folder {
+        let now = chrono::Utc::now().timestamp();
+        let (folder, query, limit) = (q.folder.as_str(), q.query.as_str(), q.limit);
+        let base = match folder {
             "all" => "?1 = ?1",
             "starred" => "?1 = ?1 AND is_starred = 1 AND folder != 'trash'",
+            "snoozed" => "?1 = ?1 AND folder = 'inbox'",
             _ => "folder = ?1",
         };
+        let view = format!("{} AND (?3 = '' OR account_id = ?3)", base);
+        let lookup = if folder == "snoozed" { "inbox" } else { folder };
 
-        let in_view: Vec<Message> = {
+        let in_view: Vec<(Message, i64, i64)> = {
+            // A conversation that woke from snooze sorts by when it woke.
             let mut stmt = conn.prepare(&format!(
-                "SELECT {} FROM messages WHERE {} ORDER BY date_ts DESC, rowid DESC",
+                "SELECT {}, snoozed_until, woke_at FROM messages WHERE {} ORDER BY MAX(date_ts, woke_at) DESC, rowid DESC",
                 LIST_COLUMNS, view
             ))?;
-            let rows = stmt.query_map([folder], Self::row_to_message)?;
+            let rows = stmt.query_map(params![lookup, "", q.account], |r| {
+                Ok((Self::row_to_message(r)?, r.get::<_, i64>(26)?, r.get::<_, i64>(27)?))
+            })?;
             rows.collect::<Result<_>>()?
         };
 
@@ -773,7 +891,7 @@ impl Storage {
                 view
             ))?;
             let pattern = format!("%{}%", like_escape(query));
-            let rows = stmt.query_map(params![folder, pattern], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![lookup, pattern, q.account], |r| r.get::<_, String>(0))?;
             Some(rows.collect::<Result<_>>()?)
         };
 
@@ -785,18 +903,22 @@ impl Storage {
              WHERE thread_id = ?1 AND (folder = 'trash') = ?2",
         )?;
         let mut out: Vec<ThreadRow> = Vec::new();
+        // Per conversation: is every message in view snoozed (still due)?
+        let mut all_snoozed: Vec<bool> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
-        for msg in in_view {
+        for (msg, snoozed_until, _woke) in in_view {
             if matching.as_ref().is_some_and(|m| !m.contains(&msg.thread_id)) {
                 continue;
             }
+            let snoozed = snoozed_until > now;
+            let important = msg.is_important || !msg.bulk;
             if let Some(&i) = index.get(&msg.thread_id) {
                 let row = &mut out[i];
                 row.unread |= msg.is_unread;
+                row.important |= important;
+                row.snoozed_until = row.snoozed_until.max(if snoozed { snoozed_until } else { 0 });
+                all_snoozed[i] &= snoozed;
                 row.ids.push(msg.id);
-                continue;
-            }
-            if out.len() >= limit as usize {
                 continue;
             }
             // Size, stars and files of the whole conversation, outside Trash
@@ -807,19 +929,44 @@ impl Storage {
                 })
                 .map(|(n, s, a)| (n, s.unwrap_or(false), a.unwrap_or(false)))?;
             index.insert(msg.thread_id.clone(), out.len());
+            all_snoozed.push(snoozed);
             out.push(ThreadRow {
                 count,
                 unread: msg.is_unread,
                 starred: starred || msg.is_starred,
                 attachments: attachments || msg.has_attachments,
                 ids: vec![msg.id.clone()],
+                important,
+                snoozed_until: if snoozed { snoozed_until } else { 0 },
                 latest: msg,
             });
         }
-        for row in &mut out {
+
+        // Snoozed conversations live in "snoozed" until they are due, or
+        // until a new message arrives in them (that one is not snoozed).
+        let mut rows: Vec<ThreadRow> = out
+            .into_iter()
+            .zip(all_snoozed)
+            .filter(|(_, snoozed)| match folder {
+                "inbox" | "starred" => !snoozed,
+                "snoozed" => *snoozed,
+                _ => true,
+            })
+            .map(|(row, _)| row)
+            .filter(|row| match q.category.as_str() {
+                "important" => row.important,
+                "other" => !row.important,
+                _ => true,
+            })
+            .collect();
+        if folder == "snoozed" {
+            rows.sort_by_key(|r| r.snoozed_until);
+        }
+        rows.truncate(limit as usize);
+        for row in &mut rows {
             row.count = row.count.max(row.ids.len() as u32);
         }
-        Ok(out)
+        Ok(rows)
     }
 
     /// A conversation's messages, oldest first, without bodies. Trash is left
@@ -876,20 +1023,88 @@ impl Storage {
     // ------------------------------------------------------------- pending ops
 
     pub fn enqueue_op(&self, account_id: &str, op: &str, folder: &str, uid: u32, arg: &str) -> Result<()> {
+        self.enqueue_op_at(account_id, op, folder, uid, arg, 0).map(|_| ())
+    }
+
+    /// Queues an op that is not pushed before `ready_at` (Unix time), so it
+    /// can still be taken back. Returns its id.
+    pub fn enqueue_op_at(&self, account_id: &str, op: &str, folder: &str, uid: u32, arg: &str, ready_at: i64) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO pending_ops (account_id, op, folder, uid, arg) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![account_id, op, folder, uid, arg],
+            "INSERT INTO pending_ops (account_id, op, folder, uid, arg, ready_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![account_id, op, folder, uid, arg, ready_at],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Takes queued ops back. Returns false when any was already pushed.
+    pub fn cancel_ops(&self, ids: &[i64]) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let mut all = true;
+        for id in ids {
+            all &= conn.execute("DELETE FROM pending_ops WHERE id = ?1", [id])? == 1;
+        }
+        Ok(all)
+    }
+
+    /// Puts a message back where it was before a local move (undo).
+    pub fn restore_location(&self, id: &str, folder: &str, uid: u32) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET folder = ?2, remote_uid = ?3 WHERE id = ?1",
+            params![id, folder, uid],
         )?;
         Ok(())
+    }
+
+    /// Hides messages from the Inbox until `until` (Unix time); 0 unsnoozes.
+    pub fn set_snooze(&self, ids: &[String], until: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        for id in ids {
+            conn.execute("UPDATE messages SET snoozed_until = ?2, woke_at = 0 WHERE id = ?1", params![id, until])?;
+        }
+        Ok(())
+    }
+
+    pub fn snoozed_until(&self, id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT snoozed_until FROM messages WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Wakes messages whose snooze is due: they sort to the top as of now.
+    /// Returns them, newest first, for marking unread and announcing.
+    pub fn wake_due(&self, now: i64) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let due: Vec<Message> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {} FROM messages WHERE snoozed_until > 0 AND snoozed_until <= ?1 ORDER BY date_ts DESC",
+                LIST_COLUMNS
+            ))?;
+            let rows = stmt.query_map([now], Self::row_to_message)?;
+            rows.collect::<Result<_>>()?
+        };
+        for m in &due {
+            conn.execute("UPDATE messages SET snoozed_until = 0, woke_at = ?2 WHERE id = ?1", params![m.id, now])?;
+        }
+        Ok(due)
+    }
+
+    /// The earliest time a queued op becomes ready, if any is waiting.
+    pub fn next_op_ready_at(&self) -> Result<Option<i64>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT MIN(ready_at) FROM pending_ops WHERE ready_at > 0", [], |r| r.get(0))
     }
 
     pub fn pending_ops(&self, account_id: &str) -> Result<Vec<PendingOp>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, account_id, op, folder, uid, arg FROM pending_ops WHERE account_id = ?1 ORDER BY id",
+            "SELECT id, account_id, op, folder, uid, arg FROM pending_ops
+             WHERE account_id = ?1 AND ready_at <= ?2 ORDER BY id",
         )?;
-        let rows = stmt.query_map([account_id], |r| {
+        let rows = stmt.query_map(params![account_id, chrono::Utc::now().timestamp()], |r| {
             Ok(PendingOp {
                 id: r.get(0)?,
                 account_id: r.get(1)?,
@@ -975,6 +1190,10 @@ fn like_escape(s: &str) -> String {
 mod tests {
     use super::*;
 
+    fn tq(folder: &str, query: &str, limit: u32) -> ThreadQuery {
+        ThreadQuery { folder: folder.into(), query: query.into(), limit, ..Default::default() }
+    }
+
     fn account(id: &str) -> Account {
         Account {
             id: id.into(),
@@ -1047,7 +1266,8 @@ mod tests {
         assert_eq!(s.get_messages("inbox", "Subject 2", 10).unwrap().len(), 1);
         assert_eq!(s.get_messages("inbox", "100%", 10).unwrap().len(), 0);
         assert_eq!(s.get_messages("starred", "", 10).unwrap().len(), 1);
-        assert_eq!(s.counts().unwrap(), (2, 1));
+        let c = s.counts("").unwrap();
+        assert_eq!((c.inbox_unread, c.starred), (2, 1));
 
         let keep: HashSet<u32> = [2].into_iter().collect();
         assert_eq!(s.prune_missing("a", "inbox", &keep).unwrap(), 1);
@@ -1106,7 +1326,7 @@ mod tests {
         s.upsert_synced(&reply("a", "sent", 1, "<me@x>", "<root@x>", 200), &[], None).unwrap();
         s.upsert_synced(&reply("a", "inbox", 3, "<back@x>", "<me@x>", 300), &[], None).unwrap();
 
-        let rows = s.list_threads("inbox", "", 50).unwrap();
+        let rows = s.list_threads(&tq("inbox", "", 50)).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].latest.remote_uid, 3, "newest message of the conversation leads the row");
         assert_eq!(rows[0].count, 3, "the sent reply counts");
@@ -1119,10 +1339,10 @@ mod tests {
 
         // A copy of your reply that also landed in the Inbox counts once.
         s.upsert_synced(&reply("a", "inbox", 4, "<me@x>", "<root@x>", 200), &[], None).unwrap();
-        assert_eq!(s.list_threads("inbox", "", 50).unwrap()[0].count, 3);
+        assert_eq!(s.list_threads(&tq("inbox", "", 50)).unwrap()[0].count, 3);
 
         // The Sent folder shows the same conversation once.
-        let sent = s.list_threads("sent", "", 50).unwrap();
+        let sent = s.list_threads(&tq("sent", "", 50)).unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].count, 3);
     }
@@ -1134,7 +1354,7 @@ mod tests {
         s.upsert_synced(&reply("a", "inbox", 5, "<r2@x>", "<r1@x>", 300), &[], None).unwrap();
         s.upsert_synced(&reply("a", "inbox", 4, "<r1@x>", "<zz-root@x>", 200), &[], None).unwrap();
         s.upsert_synced(&Message { subject: "Plan".into(), ..msg("a", "archive", 9, "<zz-root@x>", 100) }, &[], None).unwrap();
-        let rows = s.list_threads("all", "", 50).unwrap();
+        let rows = s.list_threads(&tq("all", "", 50)).unwrap();
         assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| &r.latest.thread_id).collect::<Vec<_>>());
         assert_eq!(rows[0].count, 3);
     }
@@ -1152,7 +1372,7 @@ mod tests {
                                    ..msg("a", "inbox", 3, "<d3@x>", 12 * day) }, &[], None).unwrap();
         // No "Re:": a new conversation even with the same subject.
         s.upsert_synced(&Message { subject: "Dinner on Saturday?".into(), ..msg("a", "inbox", 4, "<d4@x>", 13 * day) }, &[], None).unwrap();
-        let counts: Vec<u32> = s.list_threads("inbox", "", 50).unwrap().iter().map(|r| r.count).collect();
+        let counts: Vec<u32> = s.list_threads(&tq("inbox", "", 50)).unwrap().iter().map(|r| r.count).collect();
         assert_eq!(counts, vec![1, 1, 2]);
     }
 
@@ -1162,13 +1382,13 @@ mod tests {
         s.save_account(&account("a")).unwrap();
         s.upsert_synced(&Message { subject: "Plan".into(), ..msg("a", "inbox", 1, "<root@x>", 100) }, &[], None).unwrap();
         s.upsert_synced(&Message { body: "budget numbers".into(), ..reply("a", "inbox", 2, "<b@x>", "<root@x>", 200) }, &[], None).unwrap();
-        let found = s.list_threads("inbox", "budget", 50).unwrap();
+        let found = s.list_threads(&tq("inbox", "budget", 50)).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].ids.len(), 2, "the whole conversation comes along");
-        assert!(s.list_threads("inbox", "nothing like this", 50).unwrap().is_empty());
+        assert!(s.list_threads(&tq("inbox", "nothing like this", 50)).unwrap().is_empty());
 
         s.move_local("a:inbox:2", "trash").unwrap();
-        assert_eq!(s.list_threads("inbox", "", 50).unwrap()[0].count, 1, "trashed replies are not counted");
+        assert_eq!(s.list_threads(&tq("inbox", "", 50)).unwrap()[0].count, 1, "trashed replies are not counted");
         let thread_id = s.get_message("a:inbox:1").unwrap().unwrap().thread_id;
         assert_eq!(s.get_thread(&thread_id, true).unwrap().len(), 1);
     }
@@ -1191,7 +1411,7 @@ mod tests {
             .unwrap();
         }
         let s = Storage::new(path.to_str().unwrap()).unwrap();
-        let rows = s.list_threads("inbox", "", 50).unwrap();
+        let rows = s.list_threads(&tq("inbox", "", 50)).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].count, 2);
     }

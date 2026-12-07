@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- The Inbox is split into Important (mail from people) and Other
+  (newsletters, notifications, mail from machines). Lists are recognised by
+  their `List-Id`, `List-Unsubscribe`, `Precedence` and `Auto-Submitted`
+  headers and noreply-style addresses; sign-in alerts and codes stay in
+  Important. `g o` opens Other. Settings → General turns the split off.
+- Snooze (`h`, or the clock in the reading pane): later today, this evening,
+  tomorrow, this weekend or next week. Snoozed conversations wait in a
+  Snoozed folder, come back to the top of the Inbox unread with a
+  notification, and come back at once when a new reply arrives.
+- Undo (`z`, `Ctrl+Z`, or the bar at the bottom) for archive, delete, move
+  and snooze. Moves wait ten seconds before they reach the server.
+- Undo send: a sent message waits 5 seconds before it goes out, and Undo
+  puts it back in the composer. Settings → General sets 0, 5, 10 or 20 s.
+- Command palette (`Ctrl+K`): every action by name, plus mail from every
+  folder as you type.
+- One account at a time: click an account in the sidebar or press
+  `Ctrl+1…9`; `Ctrl+0` shows all again. Each account shows its unread count.
+- Sender avatars with initials, in a steady colour per sender.
+- Tracker blocking: open-tracking pixels from 30 known services and any
+  invisible image are blocked even when images are loaded, and each message
+  says "No trackers found" or which trackers were blocked.
+- Unsubscribe link for mailing lists (their `List-Unsubscribe` web page, or
+  a prepared message to their unsubscribe address).
+- `gist-mcp`, an MCP server for AI apps (Claude Desktop, Claude Code, Cursor,
+  …): list, search and read conversations; archive, trash, star, mark read
+  and snooze; draft replies and new mail, which open in Gist's composer to
+  check and send; and send, only if allowed. Settings → AI apps sets what
+  they may do and which accounts they see. Trash, sign-in codes and security
+  messages are never shared. A running Gist shows the changes at once and
+  pushes them. Add it with `claude mcp add gist -- gist-mcp`.
+
+### Changed
+- Database schema upgraded to v6. Existing mail is sorted into Important and
+  Other on first start, from the stored headers where there are any.
+- The status line offers `H` Snooze and `Ctrl+K` Commands.
+
+
 ## 0.4.0 — 2026-12-07
 
 ### Added

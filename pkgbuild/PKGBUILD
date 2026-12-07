@@ -59,6 +59,8 @@ check() {
 package() {
   cd "$_srcdir"
   install -Dm755 build/gist-mail "$pkgdir/usr/bin/gist-mail"
+  # MCP server for AI apps (Claude, Cursor, …): claude mcp add gist -- gist-mcp
+  install -Dm755 core/target/release/gist-mcp "$pkgdir/usr/bin/gist-mcp"
   install -Dm644 pkgbuild/gist-mail.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/gist-mail.svg"
   install -Dm644 pkgbuild/gist-mail.desktop "$pkgdir/usr/share/applications/gist-mail.desktop"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

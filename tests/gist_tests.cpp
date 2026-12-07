@@ -73,6 +73,7 @@ class GistTests : public QObject {
                 QSqlQuery q("SELECT COUNT(*) FROM pending_ops", db);
                 if (q.next())
                     n = q.value(0).toInt();
+
             }
         }
         QSqlDatabase::removeDatabase("probe");
@@ -167,6 +168,113 @@ private slots:
         QCOMPARE(backend.threads().size(), 1);
         backend.deleteCurrent();
         QVERIFY(backend.threads().isEmpty());
+    }
+
+    void execSql(const QString &sql) {
+        {
+            auto db = QSqlDatabase::addDatabase("QSQLITE", "exec");
+            db.setDatabaseName(m_dir->path() + "/gist.db");
+            QVERIFY(db.open());
+            QSqlQuery q(db);
+            QVERIFY2(q.exec(sql), qPrintable(q.lastError().text()));
+        }
+        QSqlDatabase::removeDatabase("exec");
+    }
+
+    void testInboxSplitsPeopleFromLists() {
+        seed();
+        execSql("UPDATE messages SET bulk = 1, list_unsubscribe = '<mailto:leave@example.com>' WHERE id = 'm3'");
+        Backend backend(m_dir->path());
+        QVERIFY(backend.splitInbox());
+        QVERIFY(backend.categoryShown());
+        QCOMPARE(backend.category(), QString("important"));
+        QCOMPARE(backend.threads().size(), 2);
+        QCOMPARE(backend.threads()[0].toMap().value("initials").toString(), QString("B"));
+        QCOMPARE(backend.importantUnread(), 1);
+        QCOMPARE(backend.otherUnread(), 1);
+        QCOMPARE(backend.unreadCount(), 2);
+
+        backend.setCategory("other");
+        QCOMPARE(backend.threads().size(), 1);
+        QCOMPARE(backend.currentThread().value("id").toString(), QString("m3"));
+        QCOMPARE(backend.currentThread().value("listUnsubscribe").toString(), QString("<mailto:leave@example.com>"));
+
+        // A search looks through both sides.
+        backend.setSearchQuery("lunch");
+        QVERIFY(!backend.categoryShown());
+        QCOMPARE(backend.threads().size(), 1);
+        backend.setSearchQuery("");
+
+        // One account at a time.
+        backend.selectAccount("nobody");
+        QVERIFY(backend.threads().isEmpty());
+        backend.selectAccountAt(-1);
+        QCOMPARE(backend.activeAccount(), QString());
+    }
+
+    void testUndoBringsAnArchivedConversationBack() {
+        seed();
+        Backend backend(m_dir->path());
+        backend.selectThread(0);
+        const QString id = backend.currentThread().value("id").toString();
+        // (The held server change is checked in the core's tests: a second
+        // SQLite library in this process cannot read the core's open database.)
+        backend.archiveCurrent();
+        QCOMPARE(backend.threads().size(), 2);
+        QCOMPARE(backend.undoLabel(), QString("Moved to Archive"));
+        backend.undo();
+        QVERIFY(backend.undoLabel().isEmpty());
+        QCOMPARE(backend.threads().size(), 3);
+        QCOMPARE(backend.currentThread().value("id").toString(), id);
+        backend.selectFolder("archive");
+        QCOMPARE(backend.threads().size(), 2); // only what was there before
+        backend.undo(); // nothing left: harmless
+    }
+
+    void testSnoozeHidesAndReturns() {
+        seed();
+        Backend backend(m_dir->path());
+        backend.selectThread(0);
+        backend.snoozeCurrent(QDateTime::currentSecsSinceEpoch() + 3600);
+        QCOMPARE(backend.threads().size(), 2);
+        QCOMPARE(backend.snoozedCount(), 1);
+        QVERIFY(backend.undoLabel().startsWith("Snoozed until"));
+        backend.selectFolder("snoozed");
+        QCOMPARE(backend.threads().size(), 1);
+        QVERIFY(!backend.threads()[0].toMap().value("snoozedLabel").toString().isEmpty());
+        backend.unsnoozeCurrent();
+        QVERIFY(backend.threads().isEmpty());
+        backend.selectFolder("inbox");
+        QCOMPARE(backend.threads().size(), 3);
+    }
+
+    void testSnoozePresets() {
+        // Tuesday 10:00: the working day is still ahead.
+        const QDateTime tue(QDate(2026, 12, 8), QTime(10, 0));
+        QStringList labels;
+        for (const auto &v : Backend::snoozePresets(tue))
+            labels << v.toMap().value("label").toString();
+        QCOMPARE(labels, QStringList({"Later today", "This evening", "Tomorrow", "This weekend", "Next week"}));
+        const auto first = Backend::snoozePresets(tue).first().toMap();
+        QCOMPARE(QDateTime::fromSecsSinceEpoch(first.value("until").toLongLong()), QDateTime(tue.date(), QTime(13, 0)));
+        const auto last = Backend::snoozePresets(tue).last().toMap();
+        QCOMPARE(QDateTime::fromSecsSinceEpoch(last.value("until").toLongLong()), QDateTime(QDate(2026, 12, 14), QTime(8, 0)));
+        // Saturday night: no evening, no weekend.
+        labels.clear();
+        for (const auto &v : Backend::snoozePresets(QDateTime(QDate(2026, 12, 12), QTime(22, 30))))
+            labels << v.toMap().value("label").toString();
+        QCOMPARE(labels, QStringList({"Tomorrow", "Next week"}));
+        // Small hours: this morning.
+        QCOMPARE(Backend::snoozePresets(QDateTime(tue.date(), QTime(2, 0))).first().toMap().value("label").toString(),
+                 QString("This morning"));
+    }
+
+    void testUnsubscribeLinkPrefersTheWeb() {
+        QCOMPARE(Backend::unsubscribeLink("<mailto:leave@x.example?subject=stop>, <https://x.example/u?id=1>"),
+                 QString("https://x.example/u?id=1"));
+        QCOMPARE(Backend::unsubscribeLink("<mailto:leave@x.example>"), QString("mailto:leave@x.example"));
+        QVERIFY(Backend::unsubscribeLink("").isEmpty());
+        QVERIFY(Backend::unsubscribeLink("<ftp://x.example>").isEmpty());
     }
 
     void testSearch() {
